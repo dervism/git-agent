@@ -14,7 +14,7 @@ pub struct Subject {
     pub about: String,
     /// `git log` arguments that list its commits.
     pub log: Vec<String>,
-    /// `git diff` arguments that show what its commits change together.
+    /// The revisions whose `git diff` shows what its commits change together.
     pub diff: Vec<String>,
     /// What to say when it has no commits.
     pub nothing: String,

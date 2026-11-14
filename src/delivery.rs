@@ -200,12 +200,8 @@ fn undo(repo: &Repo, before: &Before, made: &[CommitMade]) -> String {
             );
         }
     };
-    let short = commit.short();
-    match repo.undo_commit(
-        commit.full(),
-        before.parent.as_deref(),
-        before.branch.as_deref(),
-    ) {
+    let (short, full) = (commit.short(), commit.full());
+    match repo.undo_commit(full, before.parent.as_deref(), before.branch.as_deref()) {
         Ok(()) => {
             let place = if repo.uses_own_index() {
                 "in the work tree"
@@ -214,7 +210,7 @@ fn undo(repo: &Repo, before: &Before, made: &[CommitMade]) -> String {
             };
             format!(
                 "git-agent undid commit {short}, and its changes are still {place}. Reuse its \
-                 message with `git commit -c {short}`."
+                 message with `git commit -c {full}`."
             )
         }
         Err(error) => format!(
@@ -908,6 +904,11 @@ mod tests {
         assert!(message.contains("still staged"), "{message}");
         assert_eq!(head(dir), before);
         assert_eq!(staged(dir), ["deploy.env", "lib.rs"]);
+        let hint = message.split("git commit -c ").nth(1).unwrap_or_default();
+        let undone: String = hint.chars().take_while(char::is_ascii_hexdigit).collect();
+        assert_eq!(undone.len(), 40, "{message}");
+        let subject = run(dir, &["log", "--format=%s", "-1", &undone]);
+        assert_eq!(subject.trim(), "fix: b");
     }
 
     /// Under warn, the commit a hook added a secret to stays, and the warning names it.

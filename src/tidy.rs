@@ -8,7 +8,7 @@
 //! --autosquash` would do.
 
 use crate::conversation::fit;
-use crate::git::is_commit_hash;
+use crate::git::CommitId;
 use crate::safe_text::{escaped, one_line};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -29,7 +29,9 @@ const EDIT_HELP: &str = "\
 /// A commit to tidy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commit {
-    pub short: String,
+    /// The commit: its full hash, which the todo names it by, and git's abbreviation, which the
+    /// model and the user see.
+    pub id: CommitId,
     /// The whole message.
     pub message: String,
     /// The patch, without the diffs of excluded files.
@@ -56,7 +58,7 @@ pub fn lists_all(hashes: &[String], commits: &[Commit]) -> bool {
         && hashes
             .iter()
             .zip(commits)
-            .all(|(hash, commit)| !commit.short.is_empty() && hash.starts_with(&commit.short))
+            .all(|(hash, commit)| hash == commit.id.full())
 }
 
 /// The commits after tidying, in order.
@@ -73,6 +75,13 @@ pub struct Group {
     pub commit: usize,
     pub reword: bool,
     pub folded: Vec<usize>,
+}
+
+impl Group {
+    /// The positions of the group's commit and of the commits folded into it, in order.
+    pub fn members(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.commit).chain(self.folded.iter().copied())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,7 +123,7 @@ impl Plan {
             let _ = writeln!(
                 out,
                 "{verb:<7}{} {}",
-                commit.short,
+                commit.id.short(),
                 one_line(commit.subject())
             );
         };
@@ -173,13 +182,8 @@ pub fn from_text(text: &str, commits: &[Commit]) -> Result<Plan> {
         let mut words = line.split_whitespace();
         let verb = words.next().unwrap_or_default().to_lowercase();
         let hash = words.next().unwrap_or_default();
-        let index = commits
-            .iter()
-            .position(|commit| {
-                !hash.is_empty()
-                    && (commit.short.starts_with(hash) || hash.starts_with(&commit.short))
-            })
-            .with_context(|| format!("the line {line:?} names no commit of the plan"))?;
+        let index =
+            position_named(hash, commits).with_context(|| format!("in the line {line:?}"))?;
         if std::mem::replace(&mut seen[index], true) {
             bail!("commit {hash} is in the plan twice");
         }
@@ -206,10 +210,25 @@ pub fn from_text(text: &str, commits: &[Commit]) -> Result<Plan> {
     if let Some(missing) = seen.iter().position(|seen| !seen) {
         bail!(
             "commit {} is missing from the plan; every commit must stay",
-            commits[missing].short
+            commits[missing].id.short()
         );
     }
     Ok(Plan { groups })
+}
+
+/// The position in `commits` of the one commit `word` abbreviates. Fails when none does, as when
+/// `word` isn't 4 hex digits or more, and when more than one does.
+fn position_named(word: &str, commits: &[Commit]) -> Result<usize> {
+    let mut named = commits
+        .iter()
+        .enumerate()
+        .filter(|(_, commit)| commit.id.is_abbreviated_by(word))
+        .map(|(index, _)| index);
+    match (named.next(), named.next()) {
+        (Some(index), None) => Ok(index),
+        (None, _) => bail!("{word:?} names no commit"),
+        (Some(_), Some(_)) => bail!("{word:?} names more than one commit; give more of its hash"),
+    }
 }
 
 /// The model's plan, read from its JSON reply and made consistent (see
@@ -288,7 +307,7 @@ fn settle(mut actions: Vec<Action>, commits: &[Commit]) -> (Plan, Vec<String>) {
             if into >= index {
                 notes.push(format!(
                     "the model folded {} into a later commit; git-agent keeps it",
-                    commits[index].short
+                    commits[index].id.short()
                 ));
                 actions[index] = Action::Keep;
                 continue;
@@ -337,7 +356,7 @@ pub fn describe(commits: &[Commit], room: usize) -> String {
         .iter()
         .enumerate()
         .map(|(index, commit)| {
-            let mut head = format!("Commit {} ({}):\n", index + 1, commit.short);
+            let mut head = format!("Commit {} ({}):\n", index + 1, commit.id.short());
             for line in commit.message.lines() {
                 let _ = writeln!(head, "    {line}");
             }
@@ -384,37 +403,26 @@ fn without_patch(files: &[String]) -> String {
 }
 
 /// The `git rebase -i` todo list that carries out `plan`. `messages` holds,
-/// for each group in order, the file with its new message, if it gets one. Fails on a commit
-/// whose hash isn't one, since the todo's lines are commands that git runs.
-pub fn todo(plan: &Plan, commits: &[Commit], messages: &[Option<PathBuf>]) -> Result<String> {
+/// for each group in order, the file with its new message, if it gets one. Each commit goes by its
+/// full hash, which git takes as the commit itself, though a branch or tag has the name of its
+/// abbreviation.
+pub fn todo(plan: &Plan, commits: &[Commit], messages: &[Option<PathBuf>]) -> String {
     let mut out = String::new();
+    let line = |out: &mut String, verb: &str, index: usize| {
+        let commit = &commits[index];
+        let subject = one_line(commit.subject());
+        let _ = writeln!(out, "{verb} {} {subject}", commit.id.full());
+    };
     for (group, message) in plan.groups.iter().zip(messages) {
-        let commit = &commits[group.commit];
-        let _ = writeln!(out, "pick {} {}", hash_of(commit)?, commit.subject());
+        line(&mut out, "pick", group.commit);
         for &folded in &group.folded {
-            let commit = &commits[folded];
-            let _ = writeln!(out, "fixup {} {}", hash_of(commit)?, commit.subject());
+            line(&mut out, "fixup", folded);
         }
         if let Some(path) = message {
-            let _ = writeln!(
-                out,
-                "exec git commit --amend --quiet --no-verify --allow-empty --file {}",
-                crate::git::shell_quote(&path.to_string_lossy())
-            );
+            let _ = writeln!(out, "{}", crate::git::amend_message_line(path));
         }
     }
-    Ok(out)
-}
-
-/// `commit`'s hash, checked to be 4 to 64 hex digits, as SHA-1 and SHA-256 repositories write
-/// them, before it goes into the todo.
-fn hash_of(commit: &Commit) -> Result<&str> {
-    let hash = commit.short.as_str();
-    if is_commit_hash(hash) {
-        Ok(hash)
-    } else {
-        bail!("git-agent read a commit whose hash isn't one, so it won't rewrite the commits")
-    }
+    out
 }
 
 #[cfg(test)]
@@ -426,7 +434,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, subject)| Commit {
-                short: format!("c{index:06}"),
+                id: CommitId::of(&format!("c{index:06}")),
                 message: subject.to_string(),
                 patch: format!(
                     "diff --git a/f{index}.rs b/f{index}.rs\n--- a/f{index}.rs\n+++ b/f{index}.rs\n\
@@ -524,14 +532,91 @@ mod tests {
             from_text(edited, &commits).unwrap().groups,
             [group(0, false, &[]), group(2, true, &[1])]
         );
-        let error = |text: &str| from_text(text, &commits).unwrap_err().to_string();
-        assert!(error("keep c000000\nkeep c000001\n").contains("c000002 is missing"));
-        assert!(
-            error("fold c000000\nkeep c000001\nkeep c000002").contains("first line can't fold")
-        );
-        assert!(error("keep c000000\nkeep c000000").contains("twice"));
-        assert!(error("drop c000000\nkeep c000001\nkeep c000002").contains("unknown action"));
-        assert!(error("keep nope").contains("names no commit"));
+    }
+
+    /// An edited plan that doesn't name each commit once, in a way tidy can carry out, is refused
+    /// with the reason, the whole chain of it as the user sees it.
+    #[test]
+    fn refuses_an_edited_plan_it_cannot_carry_out() {
+        let commits = commits(&["feat: add cache", "wip", "fix typo"]);
+        let cases = [
+            ("keep c000000\nkeep c000001\n", "c000002 is missing"),
+            (
+                "fold c000000\nkeep c000001\nkeep c000002",
+                "first line can't fold",
+            ),
+            ("keep c000000\nkeep c000000", "twice"),
+            ("drop c000000\nkeep c000001\nkeep c000002", "unknown action"),
+            (
+                "keep nope",
+                "in the line \"keep nope\": \"nope\" names no commit",
+            ),
+            (
+                "keep c000\nkeep c000001",
+                "\"c000\" names more than one commit",
+            ),
+        ];
+        for (text, reason) in cases {
+            let error = format!("{:#}", from_text(text, &commits).unwrap_err());
+            assert!(error.contains(reason), "{text:?}: {error}");
+        }
+    }
+
+    /// A group's members are its commit, then the commits folded into it, in order.
+    #[test]
+    fn lists_a_group_s_commit_before_the_ones_folded_into_it() {
+        let members: Vec<usize> = group(2, false, &[0, 3]).members().collect();
+        assert_eq!(members, [2, 0, 3]);
+        assert_eq!(group(1, true, &[]).members().collect::<Vec<_>>(), [1]);
+    }
+
+    /// A line of an edited plan names its commit by a prefix of its full hash, in either case, as
+    /// long as only that commit's hash starts with it.
+    #[test]
+    fn finds_the_commit_a_line_names_by_a_prefix_of_its_hash() {
+        let commits = commits(&["feat: add cache", "wip"]);
+        let full = commits[1].id.full();
+        let found = [
+            ("c000000", Some(0)),
+            ("c0000010", Some(1)),
+            (full, Some(1)),
+            ("C000001", Some(1)),
+            ("c00", None),
+            ("c000", None),
+            ("c000000junk", None),
+            ("c000002", None),
+            ("", None),
+        ];
+        for (word, index) in found {
+            assert_eq!(position_named(word, &commits).ok(), index, "{word:?}");
+        }
+        let ambiguous = position_named("c000", &commits).unwrap_err().to_string();
+        assert!(ambiguous.contains("more than one"), "{ambiguous}");
+    }
+
+    /// Whatever a subject holds, the todo has one line per command, and only its own `exec`.
+    #[test]
+    fn writes_one_todo_line_per_command_whatever_the_subjects_hold() {
+        let commits = commits(&[
+            "a\rexec echo one",
+            "b\rexec echo two",
+            "\nexec echo three",
+            "c\r\nexec echo four",
+        ]);
+        let plan = Plan {
+            groups: vec![group(0, false, &[1]), group(2, true, &[3])],
+        };
+
+        let todo = todo(&plan, &commits, &[None, Some(PathBuf::from("/tmp/m"))]);
+
+        let lines: Vec<&str> = todo.split('\n').filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 5, "{todo:?}");
+        let commands: Vec<&str> = lines
+            .iter()
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(commands, ["pick", "fixup", "pick", "fixup", "exec"]);
+        assert!(!todo.contains('\r'), "{todo:?}");
     }
 
     #[test]
@@ -599,42 +684,20 @@ mod tests {
     #[test]
     fn checks_that_the_commits_read_are_the_commits_to_tidy() {
         let commits = commits(&["feat: add cache", "wip"]);
-        let hashes = vec![
-            format!("c000000{}", "a".repeat(33)),
-            format!("c000001{}", "b".repeat(33)),
-        ];
+        let hashes: Vec<String> = commits
+            .iter()
+            .map(|commit| commit.id.full().to_owned())
+            .collect();
         assert!(lists_all(&hashes, &commits));
         assert!(!lists_all(&hashes[..1], &commits));
         assert!(!lists_all(&hashes, &commits[..1]));
         let swapped = [hashes[1].clone(), hashes[0].clone()];
         assert!(!lists_all(&swapped, &commits));
-        let mut unnamed = commits.clone();
-        unnamed[0].short.clear();
-        assert!(!lists_all(&hashes, &unnamed));
+        let abbreviated = [commits[0].id.short().to_owned(), hashes[1].clone()];
+        assert!(!lists_all(&abbreviated, &commits));
+        let another = [hashes[0].clone(), format!("c000001{}", "b".repeat(33))];
+        assert!(!lists_all(&another, &commits));
         assert!(lists_all(&[], &[]));
-    }
-
-    #[test]
-    fn refuses_to_write_a_todo_with_a_hash_that_isnt_one() {
-        let plan = Plan {
-            groups: vec![group(0, false, &[])],
-        };
-        for short in [
-            "c000000\nexec echo injected",
-            "abc",
-            &"a".repeat(65),
-            "c00000g",
-            "",
-        ] {
-            let mut commits = commits(&["feat: add cache"]);
-            commits[0].short = short.to_owned();
-            assert!(todo(&plan, &commits, &[None]).is_err(), "{short:?}");
-        }
-        for short in ["abcd", &"f".repeat(40), &"0123456789abcdef".repeat(4)] {
-            let mut commits = commits(&["feat: add cache"]);
-            commits[0].short = short.to_owned();
-            assert!(todo(&plan, &commits, &[None]).is_ok(), "{short:?}");
-        }
     }
 
     #[test]
@@ -643,11 +706,17 @@ mod tests {
         let plan = Plan {
             groups: vec![group(0, false, &[2]), group(1, true, &[])],
         };
-        let todo = todo(&plan, &commits, &[None, Some(PathBuf::from("/tmp/it's"))]).unwrap();
+        let todo = todo(&plan, &commits, &[None, Some(PathBuf::from("/tmp/it's"))]);
+        let full = |index: usize| commits[index].id.full();
         assert_eq!(
             todo,
-            "pick c000000 feat: add cache\nfixup c000002 fix typo\npick c000001 wip\n\
-             exec git commit --amend --quiet --no-verify --allow-empty --file '/tmp/it'\\''s'\n"
+            format!(
+                "pick {} feat: add cache\nfixup {} fix typo\npick {} wip\nexec git commit --amend \
+                 --quiet --no-verify --allow-empty --cleanup=whitespace --file '/tmp/it'\\''s'\n",
+                full(0),
+                full(2),
+                full(1)
+            )
         );
         assert!(
             plan.to_json()

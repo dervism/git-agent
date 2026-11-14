@@ -547,11 +547,11 @@ impl Repo {
         } else {
             return Ok(None);
         };
-        let range: &[&str] = match scope {
+        let options: &[&str] = match scope {
             Scope::Staged => &["--cached"],
             Scope::Tracked => &[],
         };
-        Ok(Some((scope, self.diff(range, exclude)?)))
+        Ok(Some((scope, self.diff(options, &[], exclude)?)))
     }
 
     /// The changes in `scope` as a patch that `git apply` can replay: with
@@ -645,8 +645,8 @@ impl Repo {
 
     /// The paths `commit` changes, with both paths of a rename: against its first parent, or
     /// all of them for a first commit.
-    pub fn files_of(&self, commit: &str) -> Result<Vec<String>> {
-        self.nul_list(&[
+    pub fn files_of(&self, commit: &CommitId) -> Result<Vec<String>> {
+        let options = [
             "diff-tree",
             "-r",
             "-z",
@@ -654,8 +654,28 @@ impl Repo {
             "--no-renames",
             "--no-commit-id",
             "--root",
-            commit,
-        ])
+        ];
+        self.nul_list(&with_revisions(&options, &[commit.full()])?)
+    }
+
+    /// The changes of each of `commits`, one after another: its stat and its diff against its first
+    /// parent, or against the empty tree for a first commit, without the diffs of files matching
+    /// `exclude`.
+    pub fn changes_of(&self, commits: &[&CommitId], exclude: &[String]) -> Result<Changes> {
+        let empty = Changes {
+            stat: String::new(),
+            diff: String::new(),
+        };
+        commits.iter().try_fold(empty, |mut changes, commit| {
+            let parent = match self.parents(commit.full())?.into_iter().next() {
+                Some(parent) => parent,
+                None => self.empty_tree()?,
+            };
+            let part = self.changes_between(&[&parent, commit.full()], exclude)?;
+            changes.stat.push_str(&part.stat);
+            changes.diff.push_str(&part.diff);
+            Ok(changes)
+        })
     }
 
     /// The paths that differ between two commits or trees, with both paths of a rename,
@@ -829,18 +849,21 @@ impl Repo {
 
     /// The changes HEAD makes since it branched off `base`.
     pub fn branch_changes(&self, base: &str, exclude: &[String]) -> Result<Changes> {
-        self.diff(&[&format!("{base}...HEAD")], exclude)
+        self.diff(&[], &[&format!("{base}...HEAD")], exclude)
     }
 
-    /// The changes `git diff` shows with `range` (e.g. `--cached`), without the
+    /// The changes `git diff` shows with `options` (e.g. `--cached`) for `revisions`, without the
     /// diffs of files matching `exclude`.
-    fn diff(&self, range: &[&str], exclude: &[String]) -> Result<Changes> {
+    fn diff(&self, options: &[&str], revisions: &[&str], exclude: &[String]) -> Result<Changes> {
         let base = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
-        let stat = self.git_readable(&[&base[..], range, &["--stat=120"]].concat())?;
+        let stat_options = [&base[..], options, &["--stat=120"]].concat();
+        let stat = self.git_readable(&with_revisions(&stat_options, revisions)?)?;
 
         let excludes = exclude_pathspecs(exclude);
         // A deleted file's old content says little about the change; its name is enough.
-        let mut diff_args = [&base[..], range, &["--irreversible-delete", "--", ":/"]].concat();
+        let diff_options = [&base[..], options, &["--irreversible-delete"]].concat();
+        let mut diff_args = with_revisions(&diff_options, revisions)?;
+        diff_args.push(":/");
         diff_args.extend(excludes.iter().map(String::as_str));
         let diff = self.git_readable(&diff_args)?;
 
@@ -1008,7 +1031,7 @@ impl Repo {
     /// The changes between two commits, or what `git diff` shows for a range
     /// such as `main...feature`, without the diffs of files matching `exclude`.
     pub fn changes_between(&self, revisions: &[&str], exclude: &[String]) -> Result<Changes> {
-        self.diff(revisions, exclude)
+        self.diff(&[], revisions, exclude)
     }
 
     /// The full hash of the commit `revision` names, or `None` if it names none.
@@ -1027,7 +1050,8 @@ impl Repo {
 
     /// The parents of `commit`: none for a first commit, two or more for a merge.
     pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
-        let line = self.git(&["rev-list", "--parents", "--max-count=1", commit])?;
+        let options = ["rev-list", "--parents", "--max-count=1"];
+        let line = self.git(&with_revisions(&options, &[commit])?)?;
         Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
     }
 
@@ -1114,14 +1138,12 @@ impl Repo {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args = vec![
+        let options = [
             "show",
             "--no-patch",
             "--format=%H%x1f%h%x1f%an%x1f%as%x1f%s",
         ];
-        args.extend_from_slice(hashes);
-        args.push("--");
-        let shown = self.git(&args)?;
+        let shown = self.git(&with_revisions(&options, hashes)?)?;
         let summaries = shown.lines().filter_map(|line| {
             let mut parts = line.split('\x1f');
             let mut next = || parts.next().unwrap_or_default().to_owned();
@@ -1203,13 +1225,14 @@ impl Repo {
 
     /// The commits HEAD has that no remote-tracking branch has, oldest first.
     pub fn unpushed(&self) -> Result<Vec<String>> {
-        let list = self.git(&["rev-list", "--reverse", "HEAD", "--not", "--remotes"])?;
+        let list = self.git(&["rev-list", "--reverse", "HEAD", "--not", "--remotes", "--"])?;
         Ok(list.lines().map(str::to_owned).collect())
     }
 
     /// The commits on HEAD after `base`, oldest first.
     pub fn commits_after(&self, base: &str) -> Result<Vec<String>> {
-        let list = self.git(&["rev-list", "--reverse", &format!("{base}..HEAD")])?;
+        let range = format!("{base}..HEAD");
+        let list = self.git(&with_revisions(&["rev-list", "--reverse"], &[&range])?)?;
         Ok(list.lines().map(str::to_owned).collect())
     }
 
@@ -1219,7 +1242,8 @@ impl Repo {
 
     /// Whether any commit in `range` is a merge.
     pub fn has_merges(&self, range: &str) -> Result<bool> {
-        let merges = self.git(&["rev-list", "--merges", "--max-count=1", range])?;
+        let options = ["rev-list", "--merges", "--max-count=1"];
+        let merges = self.git(&with_revisions(&options, &[range])?)?;
         Ok(!merges.trim().is_empty())
     }
 
@@ -1236,6 +1260,7 @@ impl Repo {
     /// returns the new tip. The rebase runs in a temporary worktree without
     /// hooks, so this repository's work tree, index and branches are left alone.
     pub fn rewrite(&self, head: &str, base: Option<&str>, todo: &str) -> Result<String> {
+        refuse_todo_lines_tidy_doesnt_write(todo)?;
         let todo_path = std::path::absolute(self.git_path("GIT_AGENT_TODO")?)?;
         fs::write(&todo_path, todo)
             .with_context(|| format!("failed to write {}", todo_path.display()))?;
@@ -1612,9 +1637,56 @@ fn run_commit(mut command: Command, stderr: Stdio) -> Result<CommitRun> {
 /// a rebase in a temporary worktree; git passes it on to the commands those run.
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
+/// Fails on a line of `todo` that tidy doesn't write: anything but `pick`, `fixup` without `-c` or
+/// `-C`, and an `exec` that is exactly a line of [`amend_message_line`]. The rebase runs without an editor and keeps
+/// messages as they are, so a line that asks git for a message would have it commit its whole
+/// template, with the todo's paths in it; and git ends a rebase that a line stops, such as `break`
+/// or `edit`, as if it had finished.
+fn refuse_todo_lines_tidy_doesnt_write(todo: &str) -> Result<()> {
+    let foreign = todo.lines().find(|line| {
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (None, _) | (Some("pick"), _) => false,
+            (Some("exec"), _) => amend_message_path(line).is_none(),
+            (Some("fixup"), Some(commit)) => commit.starts_with('-'),
+            _ => true,
+        }
+    });
+    match foreign {
+        Some(line) => bail!("git-agent won't rebase with the todo line {line:?}"),
+        None => Ok(()),
+    }
+}
+
 /// Runs the interactive rebase of the worktree at `dir` with `todo_path` as
-/// its list, and returns the new HEAD. A failed rebase is aborted.
+/// its list, and returns the new HEAD. A rebase that fails, or stops before the end of the list,
+/// is aborted.
 fn rebase(dir: &Path, base: Option<&str>, todo_path: &Path) -> Result<String> {
+    let output = rebase_command(dir, base, todo_path)
+        .output()
+        .context("failed to run git rebase")?;
+    if !output.status.success() {
+        abort_rebase(dir);
+        return Err(rebase_failure(&output));
+    }
+    if rebase_in_progress(dir)? {
+        abort_rebase(dir);
+        bail!("`git rebase` stopped before the end of git-agent's list");
+    }
+    let head = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .context("failed to run git rev-parse")?;
+    Ok(String::from_utf8_lossy(&head.stdout).trim().to_owned())
+}
+
+/// The `git rebase -i` of the worktree at `dir` onto `base`, or from the first commit, with the
+/// list at `todo_path` in place of the one git writes. It reads the list with `#` for comments and
+/// keeps the messages of the commits it makes again as they are stored
+/// (`commit.cleanup=verbatim`), which is safe since [`Repo::rewrite`] lets no line through that
+/// asks git for a message.
+fn rebase_command(dir: &Path, base: Option<&str>, todo_path: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(dir).args([
         "-c",
@@ -1623,6 +1695,10 @@ fn rebase(dir: &Path, base: Option<&str>, todo_path: &Path) -> Result<String> {
         "rebase.updateRefs=false",
         "-c",
         "rebase.missingCommitsCheck=error",
+        "-c",
+        "core.commentChar=#",
+        "-c",
+        "commit.cleanup=verbatim",
         "rebase",
         "--interactive",
         "--empty=keep",
@@ -1633,37 +1709,74 @@ fn rebase(dir: &Path, base: Option<&str>, todo_path: &Path) -> Result<String> {
     };
     // The "editor" puts git-agent's list in place of the one git wrote.
     let editor = format!("cp {}", shell_quote(&todo_path.to_string_lossy()));
-    let output = command
+    command
         .env("GIT_SEQUENCE_EDITOR", editor)
-        .env("GIT_EDITOR", "true")
-        .output()
-        .context("failed to run git rebase")?;
-    if !output.status.success() {
-        let _ = Command::new("git")
-            .current_dir(dir)
-            .args(["rebase", "--abort"])
-            .output();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let conflicts: Vec<&str> = stdout
-            .lines()
-            .chain(stderr.lines())
-            .filter(|line| line.starts_with("CONFLICT"))
-            .collect();
-        if conflicts.is_empty() {
-            bail!("`git rebase` failed: {}", stderr.trim());
-        }
-        bail!(
+        .env("GIT_EDITOR", "true");
+    command
+}
+
+/// Ends the rebase in progress in the worktree at `dir`, if there is one, as it was before.
+fn abort_rebase(dir: &Path) {
+    let _ = Command::new("git")
+        .current_dir(dir)
+        .args(["rebase", "--abort"])
+        .output();
+}
+
+/// Why the rebase whose `output` this is failed: the conflicts it ran into, or git's error.
+fn rebase_failure(output: &std::process::Output) -> anyhow::Error {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let conflicts: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|line| line.starts_with("CONFLICT"))
+        .collect();
+    if conflicts.is_empty() {
+        anyhow!("`git rebase` failed: {}", stderr.trim())
+    } else {
+        anyhow!(
             "moving the commits as planned runs into conflicts:\n  {}",
             conflicts.join("\n  ")
-        );
+        )
     }
-    let head = Command::new("git")
+}
+
+/// Whether a rebase is still in progress in the worktree at `dir`, as one is after a line that
+/// stops it, though git exits as if it had finished.
+fn rebase_in_progress(dir: &Path) -> Result<bool> {
+    let output = Command::new("git")
         .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
+        .args(["rev-parse", "--git-path", "rebase-merge"])
         .output()
         .context("failed to run git rev-parse")?;
-    Ok(String::from_utf8_lossy(&head.stdout).trim().to_owned())
+    if !output.status.success() {
+        bail!(
+            "git couldn't tell whether the rebase finished: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let path = String::from_utf8_lossy(&output.stdout);
+    Ok(dir.join(path.trim_end_matches(['\n', '\r'])).exists())
+}
+
+/// The start of the rebase todo line that gives the commit just made a new message from a file.
+const AMEND_MESSAGE: &str =
+    "exec git commit --amend --quiet --no-verify --allow-empty --cleanup=whitespace --file";
+
+/// The rebase todo line that gives the commit just made the message in the file at `path`, as
+/// written apart from whitespace.
+pub fn amend_message_line(path: &Path) -> String {
+    format!("{AMEND_MESSAGE} {}", shell_quote(&path.to_string_lossy()))
+}
+
+/// The path of the message file in `line`, if `line` is exactly what [`amend_message_line`] writes
+/// for it: the shell then reads the path as one word, and nothing runs after it.
+fn amend_message_path(line: &str) -> Option<PathBuf> {
+    let quoted = line.strip_prefix(AMEND_MESSAGE)?.strip_prefix(' ')?;
+    let inside = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+    let path = PathBuf::from(inside.replace(r"'\''", "'"));
+    (amend_message_line(&path) == line).then_some(path)
 }
 
 /// `text` quoted for a POSIX shell.
@@ -2037,6 +2150,17 @@ fn stdout_of(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// The arguments of a git command that reads `revisions`: `options`, then the revisions between
+/// `--end-of-options` and `--`, so that git takes none of them for an option or a file's name. Paths
+/// can follow. Fails on a revision that starts with `-`, since `git diff` looks for `--no-index`
+/// among its arguments before it honours the marker.
+fn with_revisions<'a>(options: &[&'a str], revisions: &[&'a str]) -> Result<Vec<&'a str>> {
+    if let Some(dashed) = revisions.iter().find(|revision| revision.starts_with('-')) {
+        bail!("git-agent won't pass {dashed:?} to git as a revision");
+    }
+    Ok([options, &["--end-of-options"], revisions, &["--"]].concat())
+}
+
 /// `hash`, if it is an object's full hash: 40 or 64 hex digits, so it can't be taken for an
 /// option or a revision.
 fn object_hash(hash: &str) -> Result<&str> {
@@ -2073,11 +2197,6 @@ fn commit_of_record(text: &str) -> Result<Commit> {
         date: date.to_owned(),
         message: message.trim_end().to_owned(),
     })
-}
-
-/// Whether `text` is a commit's hash, short or full: 4 to 64 hex digits.
-pub fn is_commit_hash(text: &str) -> bool {
-    (4..=64).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Pathspecs that leave `patterns` out of a diff, matched from the repository root.
@@ -2859,12 +2978,11 @@ mod tests {
         let message = std::path::absolute(dir.path().join("message.txt")).unwrap();
         fs::write(&message, "docs: add notes\n").unwrap();
         let todo = format!(
-            "pick {} feat: add b\nfixup {} fix typo\npick {} wip\nexec git commit --amend --quiet \
-             --no-verify --allow-empty --file {}\n",
+            "pick {} feat: add b\nfixup {} fix typo\npick {} wip\n{}\n",
             unpushed[0],
             unpushed[2],
             unpushed[1],
-            shell_quote(&message.to_string_lossy())
+            amend_message_line(&message)
         );
         let new = repo.rewrite(&old, Some(&base), &todo).unwrap();
         assert_eq!(repo.tree(&new).unwrap(), repo.tree(&old).unwrap());
@@ -3927,13 +4045,11 @@ mod tests {
         assert_eq!(subjects, ["feat: b", "chore: bump the lockfile"]);
         assert!(patches[1].patch.trim().is_empty(), "{:?}", patches[1].patch);
         assert!(patches[0].patch.contains("+fn b() {}"));
-        assert_eq!(
-            repo.files_of(patches[1].id.short()).unwrap(),
-            ["Cargo.lock"]
-        );
-        assert_eq!(repo.files_of(patches[0].id.short()).unwrap(), ["lib.rs"]);
+        assert_eq!(repo.files_of(&patches[1].id).unwrap(), ["Cargo.lock"]);
+        assert_eq!(repo.files_of(&patches[0].id).unwrap(), ["lib.rs"]);
         let first = run(dir, &["rev-list", "--max-parents=0", "HEAD"]);
-        assert_eq!(repo.files_of(first.trim()).unwrap(), ["lib.rs"]);
+        let first = CommitId::new(first.trim(), &first[..7]).unwrap();
+        assert_eq!(repo.files_of(&first).unwrap(), ["lib.rs"]);
     }
 
     /// The commits tidy reads, as `git rev-list` lists them, and the first commit's diff,
@@ -3987,6 +4103,264 @@ mod tests {
         assert_eq!(patches.len(), 1);
         let shown = format!("+Subproject commit {moved}");
         assert!(patches[0].patch.contains(&shown), "{:?}", patches[0].patch);
+    }
+
+    /// A command's arguments put the revisions between `--end-of-options` and `--`, and refuse one
+    /// that starts with `-`.
+    #[test]
+    fn puts_the_revisions_after_the_end_of_options() {
+        let args = with_revisions(&["log", "-p"], &["HEAD", "a..b"]).unwrap();
+        assert_eq!(
+            args,
+            ["log", "-p", "--end-of-options", "HEAD", "a..b", "--"]
+        );
+        assert_eq!(
+            with_revisions(&["diff"], &[]).unwrap(),
+            ["diff", "--end-of-options", "--"]
+        );
+        for dashed in ["-p", "--no-index", "--output=x", "-", "--"] {
+            let error = with_revisions(&["diff"], &["HEAD", dashed]).unwrap_err();
+            assert!(error.to_string().contains("won't pass"), "{error}");
+        }
+    }
+
+    /// A revision git-agent passes to git is never taken for an option: one that starts with `-`
+    /// is refused before git runs, so an option that would write a file, or have `git diff` read
+    /// files outside the repository, does nothing.
+    #[test]
+    fn never_takes_a_revision_for_an_option() {
+        let (dir, repo) = isolated_repo();
+        let written = dir.path().join("written.txt");
+        let output = format!("--output={}", written.display());
+        fs::write(dir.path().join("--no-index"), "inside\n").unwrap();
+
+        for option in [output.as_str(), "--no-index", "-p"] {
+            let refused = [
+                repo.parents(option).is_err(),
+                repo.summaries(&[option]).is_err(),
+                repo.changes_between(&[option], &[]).is_err(),
+                repo.changes_between(&["HEAD", option], &[]).is_err(),
+                repo.commits_after(option).is_err(),
+                repo.has_merges(option).is_err(),
+                repo.branch_changes(option, &[]).is_err(),
+            ];
+            assert_eq!(refused, [true; 7], "{option}");
+        }
+
+        assert!(!written.exists());
+        let head = repo.resolve("HEAD").unwrap().unwrap();
+        assert!(repo.parents(&head).unwrap().is_empty());
+        assert_eq!(repo.summaries(&[&head]).unwrap()[0].hash, head);
+    }
+
+    /// A commit's changes and files are read by its full hash, so a tag named like its
+    /// abbreviation doesn't change which commit is read; and the changes of several commits
+    /// come together, a first commit's against the empty tree.
+    #[test]
+    fn reads_a_commit_by_its_full_hash_though_a_tag_has_its_short_name() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let id_of = |revision: &str| {
+            let full = run(dir, &["rev-parse", revision]);
+            let short = run(dir, &["rev-parse", "--short", revision]);
+            CommitId::new(full.trim(), short.trim()).unwrap()
+        };
+        let first = id_of("HEAD");
+        for file in ["a.txt", "b.txt"] {
+            fs::write(dir.join(file), format!("{file}\n")).unwrap();
+            run(dir, &["add", file]);
+            run(dir, &["commit", "-q", "-m", &format!("add {file}")]);
+        }
+        let last = id_of("HEAD");
+        run(dir, &["tag", last.short(), "HEAD~1"]);
+        for named in [&first, &last] {
+            fs::write(dir.join(named.full()), "a file named like a commit\n").unwrap();
+        }
+
+        assert_eq!(repo.files_of(&last).unwrap(), ["b.txt"]);
+        let changes = repo.changes_of(&[&last], &[]).unwrap();
+        assert!(changes.diff.contains("+++ b/b.txt"), "{}", changes.diff);
+        assert!(!changes.diff.contains("a.txt"), "{}", changes.diff);
+        let both = repo.changes_of(&[&first, &last], &[]).unwrap();
+        let files: Vec<&str> = both
+            .diff
+            .lines()
+            .filter_map(|line| line.strip_prefix("+++ b/"))
+            .collect();
+        assert_eq!(files, ["lib.rs", "b.txt"]);
+    }
+
+    /// The rebase reads git-agent's todo with `#` for comments, whatever `core.commentChar` says,
+    /// so a line that starts with the user's comment character still runs.
+    #[test]
+    fn rewrites_whatever_comment_character_the_user_set() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let base = repo.resolve("HEAD").unwrap().unwrap();
+        fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        run(dir, &["add", "a.rs"]);
+        run(dir, &["commit", "-q", "-m", "wip"]);
+        let old = repo.resolve("HEAD").unwrap().unwrap();
+        let message = std::path::absolute(dir.join("message.txt")).unwrap();
+        fs::write(&message, "feat: add a\n").unwrap();
+        let todo = format!("pick {old} wip\n{}\n", amend_message_line(&message));
+
+        for comment in ["e", "p"] {
+            run(dir, &["config", "core.commentChar", comment]);
+            let new = repo.rewrite(&old, Some(&base), &todo).unwrap();
+            let subject = repo.git(&["log", "--format=%s", "-1", &new]).unwrap();
+            assert_eq!(subject, "feat: add a\n", "{comment}");
+        }
+        run(dir, &["config", "--unset", "core.commentChar"]);
+        run(dir, &["config", "core.commentString", "e"]);
+        let new = repo.rewrite(&old, Some(&base), &todo).unwrap();
+        let subject = repo.git(&["log", "--format=%s", "-1", &new]).unwrap();
+        assert_eq!(subject, "feat: add a\n", "commentString");
+    }
+
+    /// A todo line that would have git ask for a message is refused before the rebase runs.
+    #[test]
+    fn refuses_a_todo_line_tidy_doesnt_write() {
+        let (dir, repo) = isolated_repo();
+        let head = repo.resolve("HEAD").unwrap().unwrap();
+        let message = dir.path().join("message.txt");
+        let asking = [
+            format!("squash {head} x"),
+            format!("s {head} x"),
+            format!("\tsquash {head} x"),
+            format!("reword {head} x"),
+            format!("fixup -c {head} x"),
+            format!("fixup -C {head} x"),
+            format!("f -c {head} x"),
+            format!("fixup\t-c {head} x"),
+            format!("fixup -c{head} x"),
+            format!(" fixup -c {head} x"),
+            format!("edit {head} x"),
+            "fixup".to_owned(),
+            "break".to_owned(),
+            "exec true".to_owned(),
+            "exec git commit --amend --allow-empty".to_owned(),
+            format!("exec {}", amend_message_line(&message)),
+            format!("{} && touch pwned", amend_message_line(&message)),
+            "# a comment".to_owned(),
+        ];
+        for line in asking {
+            let todo = format!("pick {head} x\n{line}\n");
+            let error = repo.rewrite(&head, None, &todo).unwrap_err().to_string();
+            assert!(error.contains("won't rebase"), "{line}: {error}");
+        }
+        let fine = format!(
+            "pick {head} x\n\nfixup {head} y\n{}\n",
+            amend_message_line(&message)
+        );
+        assert!(refuse_todo_lines_tidy_doesnt_write(&fine).is_ok());
+    }
+
+    /// An `exec` line passes only when it is exactly the amend line of one path, so nothing can
+    /// run after the path; a path with quotes and spaces is read back whole.
+    #[test]
+    fn reads_the_message_path_only_from_an_exact_amend_line() {
+        let tails = [
+            "'/p'; touch pwned",
+            "'/p' && touch pwned",
+            "$(touch pwned)",
+            "/p",
+            "'/p",
+            "'/p' more",
+            "'/p''",
+        ];
+        for tail in tails {
+            let line = format!("{AMEND_MESSAGE} {tail}");
+            assert_eq!(amend_message_path(&line), None, "{tail}");
+        }
+        for path in ["/tmp/it's a dir/m.txt", "/tmp/'", "/plain/m.txt", ""] {
+            let line = amend_message_line(Path::new(path));
+            assert_eq!(
+                amend_message_path(&line),
+                Some(PathBuf::from(path)),
+                "{path}"
+            );
+        }
+    }
+
+    /// A message file whose path holds a quote and a space still rewords the commit.
+    #[test]
+    fn rewords_with_a_message_whose_path_has_a_quote_and_a_space() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let base = repo.resolve("HEAD").unwrap().unwrap();
+        fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        run(dir, &["add", "a.rs"]);
+        run(dir, &["commit", "-q", "-m", "wip"]);
+        let old = repo.resolve("HEAD").unwrap().unwrap();
+        let folder = std::path::absolute(dir.join("it's a folder")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let message = folder.join("message.txt");
+        fs::write(&message, "feat: add a\n").unwrap();
+        let todo = format!("pick {old} wip\n{}\n", amend_message_line(&message));
+
+        let new = repo.rewrite(&old, Some(&base), &todo).unwrap();
+
+        let subject = repo.git(&["log", "--format=%s", "-1", &new]).unwrap();
+        assert_eq!(subject, "feat: add a\n");
+    }
+
+    /// A rebase that a line stops, though git exits as if it had finished, fails and is aborted,
+    /// leaving the branch as it was.
+    #[test]
+    fn fails_a_rebase_that_stops_before_the_end_of_the_list() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let base = repo.resolve("HEAD").unwrap().unwrap();
+        for file in ["a.rs", "b.rs"] {
+            fs::write(dir.join(file), "// a file\n").unwrap();
+            run(dir, &["add", file]);
+            run(dir, &["commit", "-q", "-m", &format!("add {file}")]);
+        }
+        let head = repo.resolve("HEAD").unwrap().unwrap();
+        let first = repo.resolve("HEAD~1").unwrap().unwrap();
+        let todo = dir.join(".git/stopping-todo");
+        fs::write(&todo, format!("pick {first} a\nbreak\npick {head} b\n")).unwrap();
+
+        let error = rebase(dir, Some(&base), &todo).unwrap_err().to_string();
+
+        assert!(error.contains("stopped before the end"), "{error}");
+        assert!(!rebase_in_progress(dir).unwrap());
+        assert_eq!(repo.resolve("HEAD").unwrap().unwrap(), head);
+    }
+
+    /// The rebase keeps every line of the messages it re-creates or rewords, whatever
+    /// `commit.cleanup` and the comment character say: a body line such as `#5` stays.
+    #[test]
+    fn keeps_every_line_of_the_messages_it_rewrites() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let base = repo.resolve("HEAD").unwrap().unwrap();
+        let commit = |file: &str, message: &str| {
+            fs::write(dir.join(file), format!("{file}\n")).unwrap();
+            run(dir, &["add", file]);
+            run(dir, &["commit", "-q", "--cleanup=verbatim", "-m", message]);
+            repo.resolve("HEAD").unwrap().unwrap()
+        };
+        let a = commit("a.rs", "feat: add a\n\n#5 is the issue");
+        let b = commit("b.rs", "fix: add b");
+        let c = commit("c.rs", "feat: add c\n\n#6 stays too");
+        let d = commit("d.rs", "wip");
+        run(dir, &["config", "core.commentChar", ";"]);
+        run(dir, &["config", "commit.cleanup", "strip"]);
+        let message = std::path::absolute(dir.join("message.txt")).unwrap();
+        fs::write(&message, "feat: add d\n\n#7 is kept\n").unwrap();
+        let todo = format!(
+            "pick {a} feat: add a\nfixup {b} fix: add b\npick {c} feat: add c\npick {d} wip\n{}\n",
+            amend_message_line(&message)
+        );
+
+        let new = repo.rewrite(&d, Some(&base), &todo).unwrap();
+
+        let messages = run(dir, &["log", "--format=%B", &format!("{base}..{new}")]);
+        for line in ["#5 is the issue", "#6 stays too", "#7 is kept"] {
+            assert!(messages.contains(line), "{line}: {messages}");
+        }
     }
 
     /// A todo that leaves a commit out fails, rather than drop the commit while the tree stays

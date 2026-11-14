@@ -46,6 +46,12 @@ impl CommitId {
     pub fn short(&self) -> &str {
         &self.short
     }
+
+    /// Whether `word` abbreviates the commit: 4 hex digits or more, in either case, that its full
+    /// hash starts with.
+    pub fn is_abbreviated_by(&self, word: &str) -> bool {
+        word.len() >= SHORTEST && self.full.starts_with(&word.to_ascii_lowercase())
+    }
 }
 
 impl PartialEq for CommitId {
@@ -71,6 +77,27 @@ impl fmt::Display for CommitId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A word abbreviates a commit when it is 4 or more hex digits, in either case, that the full
+    /// hash starts with.
+    #[test]
+    fn tells_whether_a_word_abbreviates_the_commit() {
+        let full = format!("1a2b3c4d{}", "e".repeat(32));
+        let commit = CommitId::new(&full, "1a2b3c4").unwrap();
+        let cases = [
+            ("1a2b", true),
+            ("1A2B3C4D", true),
+            (full.as_str(), true),
+            ("1a2", false),
+            ("1a2c", false),
+            ("1a2b-", false),
+            ("", false),
+        ];
+        for (word, abbreviates) in cases {
+            assert_eq!(commit.is_abbreviated_by(word), abbreviates, "{word:?}");
+        }
+        assert!(!commit.is_abbreviated_by(&format!("{full}0")));
+    }
 
     #[test]
     fn commits_are_the_same_by_their_full_hash_whatever_their_abbreviation() {

@@ -681,14 +681,14 @@ fn commits_to_tidy(
 /// show, as when `exclude` leaves out the diffs of them all.
 fn tidy_commit(repo: &Repo, commit: CommitPatch) -> Result<tidy::Commit> {
     let mut tidied = tidy::Commit {
-        short: commit.id.short().to_owned(),
+        id: commit.id,
         message: commit.message,
         patch: commit.patch,
         left_out: Vec::new(),
     };
     if tidied.shows_no_patch() {
         tidied.left_out = repo
-            .files_of(&tidied.short)?
+            .files_of(&tidied.id)?
             .iter()
             .map(|name| names::shown(name))
             .collect();
@@ -714,9 +714,8 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
             let after = repo.commits_after(&base)?;
             if let Some(pushed) = after.iter().find(|hash| !unpushed.contains(hash)) {
                 bail!(
-                    "commit {} is on a remote already; git-agent only tidies commits that aren't \
-                     pushed, so it never has to force-push",
-                    &pushed[..7]
+                    "commit {pushed} is on a remote already; git-agent only tidies commits that \
+                     aren't pushed, so it never has to force-push"
                 );
             }
             after
@@ -758,9 +757,9 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
     ui::info(format!(
         "🔍 {} commit(s) to tidy, from {} {} to {} {}",
         commits.len(),
-        commits[0].short,
+        commits[0].id.short(),
         safe_text::one_line(commits[0].subject()),
-        commits[commits.len() - 1].short,
+        commits[commits.len() - 1].id.short(),
         safe_text::one_line(commits[commits.len() - 1].subject())
     ));
     report_secrets_the_commits_add(&findings);
@@ -819,10 +818,8 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
             if plan.groups.iter().any(|group| !group.folded.is_empty())
                 || messages.iter().any(Option::is_some) =>
         {
-            Some(
-                tidy::todo(&plan, &commits, &messages)
-                    .and_then(|todo| repo.rewrite(&head, base.as_deref(), &todo)),
-            )
+            let todo = tidy::todo(&plan, &commits, &messages);
+            Some(repo.rewrite(&head, base.as_deref(), &todo))
         }
         Ok(_) => None,
         Err(err) => Some(Err(err)),
@@ -850,10 +847,7 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
     for line in repo.recent_commits(plan.groups.len())?.iter().rev() {
         ui::info(format!("   {line}"));
     }
-    ui::info(ui::dim(&format!(
-        "   To undo: git reset --keep {}",
-        &head[..7]
-    )));
+    ui::info(ui::dim(&format!("   To undo: git reset --keep {head}")));
     Ok(())
 }
 
@@ -939,10 +933,14 @@ impl Tidier<'_> {
             let commit = &self.commits[group.commit];
             ui::info(format!(
                 "\n✏️  A new message for {} {}",
-                commit.short,
+                commit.id.short(),
                 safe_text::one_line(commit.subject())
             ));
-            let mut changes = self.changes(group, &config.exclude)?;
+            let ids: Vec<&git::CommitId> = group
+                .members()
+                .map(|index| &self.commits[index].id)
+                .collect();
+            let mut changes = self.repo.changes_of(&ids, &config.exclude)?;
             changes.diff = redact::diff(&changes.diff).text;
             let mut hint = format!(
                 "The commit's current message doesn't say what it does:\n{}",
@@ -990,25 +988,6 @@ impl Tidier<'_> {
             }
         }
         Ok(true)
-    }
-
-    /// The changes of the group's commit and of the commits folded into it.
-    fn changes(&self, group: &tidy::Group, exclude: &[String]) -> Result<Changes> {
-        let mut changes = Changes {
-            stat: String::new(),
-            diff: String::new(),
-        };
-        for &index in std::iter::once(&group.commit).chain(&group.folded) {
-            let hash = &self.commits[index].short;
-            let parent = match self.repo.parents(hash)?.into_iter().next() {
-                Some(parent) => parent,
-                None => self.repo.empty_tree()?,
-            };
-            let part = self.repo.changes_between(&[&parent, hash], exclude)?;
-            changes.stat.push_str(&part.stat);
-            changes.diff.push_str(&part.diff);
-        }
-        Ok(changes)
     }
 }
 
@@ -1453,6 +1432,70 @@ mod tests {
     use conversation::test_support::configured;
     use review::test_support::{ScriptedPerson, action_for, last_lines_of_help};
     use tempfile::TempDir;
+
+    /// A new message reaches the commit as it was written apart from whitespace, whatever
+    /// `commit.cleanup` and the comment character say, so a line such as `#123 is the issue` stays.
+    #[test]
+    fn rewords_a_commit_with_its_message_as_written() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let base = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write(dir.join("a.rs"), "// a\n").unwrap();
+        run(dir, &["add", "a.rs"]);
+        run(dir, &["commit", "-q", "-m", "wip"]);
+        let head = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        let (commits, _) = commits_to_tidy(&repo, &format!("{base}..HEAD"), &[]).unwrap();
+        run(dir, &["config", "core.commentChar", ";"]);
+        run(dir, &["config", "commit.cleanup", "strip"]);
+        let written = "feat: add a  \n\n\n#123 is the issue\n; and so is this line\n\n";
+        let message = std::path::absolute(dir.join("message.txt")).unwrap();
+        fs::write(&message, written).unwrap();
+        let reword = tidy::Group {
+            commit: 0,
+            reword: true,
+            folded: Vec::new(),
+        };
+        let plan = tidy::Plan {
+            groups: vec![reword],
+        };
+
+        let todo = tidy::todo(&plan, &commits, &[Some(message)]);
+        let new = repo.rewrite(&head, Some(&base), &todo).unwrap();
+
+        let kept = run(dir, &["log", "--format=%B", "-1", &new]);
+        let cleaned = "feat: add a\n\n#123 is the issue\n; and so is this line";
+        assert_eq!(kept.trim_end(), cleaned);
+    }
+
+    /// A tag named like a commit's abbreviation doesn't change what tidy's rewrite picks: the todo
+    /// names each commit by its full hash.
+    #[test]
+    fn rewrites_the_commits_it_read_though_a_tag_has_the_short_name_of_one() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let base = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        for (file, subject) in [("a.rs", "feat: add a"), ("b.rs", "fix: add b")] {
+            fs::write(dir.join(file), format!("// {subject}\n")).unwrap();
+            run(dir, &["add", file]);
+            run(dir, &["commit", "-q", "-m", subject]);
+        }
+        let head = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        let (commits, _) = commits_to_tidy(&repo, &format!("{base}..HEAD"), &[]).unwrap();
+        let elsewhere = run(dir, &["commit-tree", "HEAD~2^{tree}", "-m", "elsewhere"]);
+        run(dir, &["tag", commits[0].id.short(), elsewhere.trim()]);
+        let fold = tidy::Group {
+            commit: 0,
+            reword: false,
+            folded: vec![1],
+        };
+        let plan = tidy::Plan { groups: vec![fold] };
+
+        let todo = tidy::todo(&plan, &commits, &[None]);
+        let new = repo.rewrite(&head, Some(&base), &todo).unwrap();
+
+        assert_eq!(repo.tree(&new).unwrap(), repo.tree(&head).unwrap());
+        assert_eq!(repo.parents(&new).unwrap(), [base]);
+    }
 
     /// A commit without a diff to show reaches tidy's prompt by the names of its files, each on
     /// the one line, so a name can't start a commit of its own there.

@@ -62,11 +62,10 @@ impl FitReport {
 
 /// Says which model gets the prompt, and how much of its context the prompt takes.
 pub fn report_model(model: &Model, prompt_tokens: usize) {
-    ui::info(format!(
-        "{} {}",
-        model_named(model),
-        ui::dim(&context_taken(model, prompt_tokens))
-    ));
+    ui::info(
+        ui::plain(format!("{} ", model_named(model)))
+            .then(ui::dim(context_taken(model, prompt_tokens))),
+    );
     if let Some(note) = assumed_context(model) {
         ui::info(ui::dim(&note));
     }

@@ -1,22 +1,24 @@
 //! Showing a proposal, and revising it until the user accepts it or quits.
 
-use super::{Action, Person, Review, ask_action};
+use super::{Action, Person, Review, Told, ask_action};
 use crate::conversation::models::Model;
 use crate::conversation::{generate_message, refine_messages};
 use crate::server::{Message, ModelServer};
-use crate::ui;
 use anyhow::Result;
 
 const SUBJECT_LIMIT: usize = 72;
 
-pub fn show_proposal<T>(review: &Review<T>, text: &str) -> Result<()> {
-    ui::show_framed(review.heading, text)?;
+/// Shows `person` the proposal `text` under the review's heading, and warns them about a first
+/// line longer than is conventional.
+pub fn show_proposal<T>(review: &Review<T>, text: &str, person: &dyn Person) -> Result<()> {
+    let heading = review.heading;
+    person.tell(Told::Proposal { heading, text })?;
     let first_len = text.lines().next().unwrap_or_default().chars().count();
     if first_len > SUBJECT_LIMIT {
-        ui::warn(format!(
+        person.warn(format!(
             "the {} is {first_len} characters; {SUBJECT_LIMIT} or fewer is conventional",
             review.first_line
-        ));
+        ))?;
     }
     Ok(())
 }
@@ -78,25 +80,66 @@ where
         // A failed edit or generation keeps the current text so the review can go on.
         match revised {
             Ok(Some(revised)) => text = revised,
-            Ok(None) => ui::warn(format!(
+            Ok(None) => person.warn(format!(
                 "the edited {} was empty; keeping the previous one",
                 review.noun
-            )),
-            Err(err) => ui::error(&err),
+            ))?,
+            Err(err) => person.tell(Told::Error(&err))?,
         }
-        show_proposal(review, &text)?;
+        show_proposal(review, &text, person)?;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{REVIEW, declining_with};
+    use super::super::test_support::{Heard, REVIEW, declining_with};
     use super::*;
     use crate::conversation::test_support::{ScriptedPerson, configured};
     use crate::server::Role;
     use crate::server::test_support::FakeServer;
     use anyhow::anyhow;
     use std::cell::Cell;
+
+    /// A proposal is shown to the person under the review's heading, and a first line longer than
+    /// is conventional is a warning to them.
+    #[test]
+    fn shows_the_person_the_proposal_and_warns_about_a_long_first_line() {
+        let person = ScriptedPerson::away();
+        let long = "x".repeat(SUBJECT_LIMIT + 1);
+
+        show_proposal(&REVIEW, "a short title", &person).unwrap();
+        show_proposal(&REVIEW, &long, &person).unwrap();
+
+        let shown = |text: &str| Heard::Shown {
+            heading: REVIEW.heading.to_owned(),
+            text: text.to_owned(),
+        };
+        let warned = format!(
+            "the title is {} characters; {SUBJECT_LIMIT} or fewer is conventional",
+            SUBJECT_LIMIT + 1
+        );
+        let heard = [shown("a short title"), shown(&long), Heard::Warning(warned)];
+        assert_eq!(person.heard(), heard);
+    }
+
+    /// The first line counts in characters, not bytes, and only a first line longer than the
+    /// limit is a warning.
+    #[test]
+    fn warns_only_about_a_first_line_longer_than_the_limit_in_characters() {
+        let body = "x".repeat(SUBJECT_LIMIT * 2);
+        for (text, warned) in [
+            ("x".repeat(SUBJECT_LIMIT), false),
+            ("ø".repeat(SUBJECT_LIMIT), false),
+            ("ø".repeat(SUBJECT_LIMIT + 1), true),
+            (format!("a short title\n\n{body}"), false),
+        ] {
+            let person = ScriptedPerson::away();
+            show_proposal(&REVIEW, &text, &person).unwrap();
+            let warnings = person.heard().into_iter();
+            let warnings = warnings.filter(|heard| matches!(heard, Heard::Warning(_)));
+            assert_eq!(warnings.count(), usize::from(warned), "{text:?}");
+        }
+    }
 
     /// Runs a review of "draft" that `person` types through, with a model whose replies are
     /// numbered versions, or fail if `failing`, and an editor that adds ", edited" or fails
@@ -169,6 +212,17 @@ mod tests {
         let accepted = reviewed(&person, &versions(), &[Some(false), None]).await;
 
         assert_eq!(accepted, Some((1, "draft".to_owned())));
+        let draft = Heard::Shown {
+            heading: REVIEW.heading.to_owned(),
+            text: "draft".to_owned(),
+        };
+        let heard = [
+            Heard::Warning("the edited thing was empty; keeping the previous one".to_owned()),
+            draft.clone(),
+            Heard::Error("the editor failed".to_owned()),
+            draft,
+        ];
+        assert_eq!(person.heard(), heard);
     }
 
     #[tokio::test(flavor = "current_thread")]

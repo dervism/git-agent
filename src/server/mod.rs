@@ -127,7 +127,7 @@ impl ModelServer for Server {
 pub mod test_support {
     use super::{Message, ModelInfo, ModelServer, Reply, Request};
     use anyhow::{Result, anyhow};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// How a fake model answers a conversation.
     type Answer<'a> = Box<dyn Fn(&[Message]) -> Result<String> + 'a>;
@@ -145,6 +145,18 @@ pub mod test_support {
         /// A model that gives the same reply to everything.
         pub fn replying(reply: &'a str) -> Self {
             Self::answering(move |_| Ok(reply.to_owned()))
+        }
+
+        /// A model that gives `replies` in turn, one to each request, and then fails.
+        pub fn replying_in_turn(replies: &'a [&'a str]) -> Self {
+            let asked = Cell::new(0);
+            Self::answering(move |_| {
+                let reply = replies.get(asked.get()).copied();
+                asked.set(asked.get() + 1);
+                reply
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("the server went away"))
+            })
         }
 
         /// A model that answers with what `answer` makes of the conversation, or fails as

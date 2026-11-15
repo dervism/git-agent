@@ -137,19 +137,12 @@ enum UntrackedChoice {
 /// Asks `person` what to do with untracked files that look like they should be ignored,
 /// until they answer y, n or q. End of input means quit.
 fn ask_untracked(person: &dyn Person) -> Result<UntrackedChoice> {
-    let question = format!(
-        "Add them to .gitignore? {}",
-        ui::dim("[Y]es  [n]o, commit them too  [q]uit ›")
+    let question = ui::question(
+        "Add them to .gitignore?",
+        "[Y]es  [n]o, commit them too  [q]uit ›",
     );
-    loop {
-        let Some(answer) = person.typed_at(&question)? else {
-            return Ok(UntrackedChoice::Quit);
-        };
-        match untracked_choice(&answer) {
-            Some(choice) => return Ok(choice),
-            None => ui::info("Please answer y, n or q."),
-        }
-    }
+    let choice = person.ask_until(&question, untracked_choice, "Please answer y, n or q.")?;
+    Ok(choice.unwrap_or(UntrackedChoice::Quit))
 }
 
 /// The choice `answer` makes about the untracked files, in any case, or `None` if it's none
@@ -412,7 +405,7 @@ fn joined_names(pointers: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::git::test_support::{isolated_repo, run};
-    use crate::review::test_support::ScriptedPerson;
+    use crate::review::test_support::{Heard, ScriptedPerson};
     use std::fs;
     use tempfile::TempDir;
 
@@ -484,6 +477,8 @@ mod tests {
         let ignored = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
         assert!(ignored.contains(".env"), "{ignored:?}");
         assert_eq!(person.lines_left(), 0);
+        let again = Heard::Note("Please answer y, n or q.".to_owned());
+        assert_eq!(person.heard(), [again]);
     }
 
     #[test]

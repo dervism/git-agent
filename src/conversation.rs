@@ -23,7 +23,7 @@ pub use report::{report_fit, report_model};
 /// person to discuss with.
 #[cfg(test)]
 pub mod test_support {
-    pub use super::exchange::test_support::ScriptedPerson;
+    pub use super::exchange::test_support::{Heard, ScriptedPerson};
     pub use super::messages::test_support::{changes, diff};
     pub use super::models::test_support::configured;
 }

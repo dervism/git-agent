@@ -1,124 +1,41 @@
 //! Terminal output, and reading what the user types.
 //!
-//! The commit message goes to stdout; status, warnings and prompts go to stderr.
-//! This module is the only one that may write to them (`clippy.toml`), so that all of it
-//! goes through [`for_terminal`].
-#![allow(clippy::disallowed_methods)]
+//! The commit message goes to stdout; status, warnings and prompts go to stderr. Only `gate`
+//! takes them (`clippy.toml`), and its `Gate` writes only text that [`Styled::for_terminal`]
+//! made, which escapes everything but git-agent's own styles. Besides the gate, these write to
+//! the terminal: the prompts in [`ask`], which `inquire` draws and which take only
+//! [`crate::safe_text::Label`]s; child processes such as `git push`, which write as they do when
+//! the user runs them; clap, for the help, the version and errors in the arguments; and Rust's
+//! own messages for a panic or a fatal error.
 
-use crate::safe_text;
+pub mod ask;
+mod gate;
+mod styled;
+
 use anyhow::{Context, Result};
-use std::fmt::{self, Display};
-use std::io::{self, BufRead, IsTerminal, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use gate::{Gate, stderr, stdout};
+use std::fmt;
+use std::io::{self, BufRead, Write};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-/// Writes a line to stderr, for the user. Unlike `eprintln!`, it doesn't panic
-/// when the terminal has gone away, so that a hangup can end the program properly.
-macro_rules! say {
-    ($($line:tt)*) => {
-        to_stderr(&format!($($line)*))
-    };
-}
-
-const RESET: &str = "\x1b[0m";
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const RED: &str = "\x1b[31m";
-const GREEN: &str = "\x1b[32m";
-const YELLOW: &str = "\x1b[33m";
-/// All that [`paint`] writes, and the only escape sequences allowed through to the terminal.
-const STYLES: [&str; 6] = [RESET, BOLD, DIM, RED, GREEN, YELLOW];
+use styled::Shown;
+pub use styled::{Styled, bold, dim, green, plain, question, red, yellow};
 
 /// Whether stdout is a terminal rather than a file or a pipe.
 pub fn stdout_is_terminal() -> bool {
-    io::stdout().is_terminal()
+    stdout().is_terminal()
 }
 
 /// Whether stderr is a terminal rather than a file or a pipe.
 pub fn stderr_is_terminal() -> bool {
-    io::stderr().is_terminal()
+    stderr().is_terminal()
 }
 
 fn color_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("NO_COLOR").is_none()
-            && io::stderr().is_terminal()
-            && io::stdout().is_terminal()
-    })
-}
-
-fn paint(style: &str, text: &str) -> String {
-    painted(color_enabled(), style, text)
-}
-
-/// `text` in `style` when `color` is on, and as it is when it isn't.
-fn painted(color: bool, style: &str, text: &str) -> String {
-    if color {
-        format!("{style}{text}{RESET}")
-    } else {
-        text.to_owned()
-    }
-}
-
-pub fn bold(text: &str) -> String {
-    paint(BOLD, text)
-}
-
-pub fn dim(text: &str) -> String {
-    paint(DIM, text)
-}
-
-pub fn red(text: &str) -> String {
-    paint(RED, text)
-}
-
-pub fn green(text: &str) -> String {
-    paint(GREEN, text)
-}
-
-pub fn yellow(text: &str) -> String {
-    paint(YELLOW, text)
-}
-
-/// `text` with everything unsafe escaped, so that text from a repository, a model or a
-/// server can't change the terminal. With `color`, the styles of [`paint`] stay: they
-/// can dim or color text, and can't hide it.
-fn for_terminal(text: &str, color: bool) -> Shown {
-    if !color {
-        return Shown(safe_text::escaped(text));
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((at, style)) = next_style(rest) {
-        out.push_str(&safe_text::escaped(&rest[..at]));
-        out.push_str(style);
-        rest = &rest[at + style.len()..];
-    }
-    out.push_str(&safe_text::escaped(rest));
-    Shown(out)
-}
-
-/// Text that [`for_terminal`] made safe, ready to be written. It isn't a `&str`, so it can't
-/// be passed on as text by mistake and made safe a second time, which would show the styles
-/// it kept as text.
-struct Shown(String);
-
-impl Display for Shown {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Where the first of the [`STYLES`] in `text` starts, and which it is.
-fn next_style(text: &str) -> Option<(usize, &'static str)> {
-    text.match_indices('\x1b').find_map(|(at, _)| {
-        STYLES
-            .iter()
-            .find(|style| text[at..].starts_with(**style))
-            .map(|style| (at, *style))
+        std::env::var_os("NO_COLOR").is_none() && stderr().is_terminal() && stdout().is_terminal()
     })
 }
 
@@ -126,30 +43,28 @@ fn next_style(text: &str) -> Option<(usize, &'static str)> {
 /// reader of git-agent's output. A child that inherits stdout dies of `SIGPIPE` once that
 /// reader has gone, even after it has done its work.
 pub fn child_stdout_on_stderr() -> io::Result<Stdio> {
-    stdio_cloned_from(io::stderr().as_fd())
+    stderr().for_a_child()
 }
 
-/// A [`Stdio`] that writes to `stream`, which stays open for the caller too.
-fn stdio_cloned_from(stream: BorrowedFd<'_>) -> io::Result<Stdio> {
-    stream.try_clone_to_owned().map(Stdio::from)
-}
-
-/// The one way to stderr for everything the user reads there.
-fn to_stderr(line: &str) {
-    if heard_by_a_test(line) {
+/// The one way to stderr for everything the user reads there. Unlike `eprintln!`, it doesn't
+/// panic when the terminal has gone away, so that a hangup can end the program properly.
+fn to_stderr(line: impl Into<Styled>) {
+    let line = line.into();
+    if heard_by_a_test(&line) {
         return;
     }
-    let _ = write_line(&mut io::stderr(), line, color_enabled());
+    let _ = stderr().line(&line.for_terminal(color_enabled()));
 }
 
-/// Whether a test on this thread hears `line` rather than the terminal.
+/// Whether a test on this thread hears `line` rather than the terminal. It hears the text as it
+/// shows without colors.
 #[cfg(test)]
-fn heard_by_a_test(line: &str) -> bool {
-    test_support::kept(line)
+fn heard_by_a_test(line: &Styled) -> bool {
+    test_support::kept(&line.for_terminal(false).to_string())
 }
 
 #[cfg(not(test))]
-fn heard_by_a_test(_: &str) -> bool {
+fn heard_by_a_test(_: &Styled) -> bool {
     false
 }
 
@@ -174,8 +89,8 @@ impl std::error::Error for OutputClosed {}
 
 /// Writes a line to stdout, after making it safe for the terminal. Fails with
 /// [`OutputClosed`] when the reader has gone away.
-pub fn out(line: &str) -> Result<()> {
-    write_to_stdout(&mut io::stdout().lock(), line, color_enabled())
+pub fn out(line: impl Into<Styled>) -> Result<()> {
+    write_to_stdout(&mut stdout().lock(), &line.into(), color_enabled())
 }
 
 /// Writes text to stdout without styles, for what a pipeline reads: a model's cleaned
@@ -183,22 +98,19 @@ pub fn out(line: &str) -> Result<()> {
 /// in them, and it keeps a new caller from printing what isn't. Fails with [`OutputClosed`]
 /// when the reader has gone away.
 pub fn plain_out(text: &str) -> Result<()> {
-    write_to_stdout(&mut io::stdout().lock(), text, false)
+    write_to_stdout(&mut stdout().lock(), &plain(text), false)
 }
 
 /// Writes `line` to `stdout`, the one way to it. Only a broken pipe means that the reader has
 /// gone away, and is [`OutputClosed`]: a search for that kind of error anywhere would also
 /// catch a failed write to `gh` or to git, which is a failure to report.
-fn write_to_stdout(stdout: &mut impl Write, line: &str, color: bool) -> Result<()> {
-    write_line(stdout, line, color).map_err(|err| match err.kind() {
-        io::ErrorKind::BrokenPipe => OutputClosed.into(),
-        _ => anyhow::Error::new(err).context("failed to write to stdout"),
-    })
-}
-
-/// Writes `line` to `to` as [`for_terminal`] makes it, and ends the line.
-fn write_line(to: &mut impl Write, line: &str, color: bool) -> io::Result<()> {
-    writeln!(to, "{}", for_terminal(line, color))
+fn write_to_stdout(stdout: &mut Gate<impl Write>, line: &Styled, color: bool) -> Result<()> {
+    stdout
+        .line(&line.for_terminal(color))
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::BrokenPipe => OutputClosed.into(),
+            _ => anyhow::Error::new(err).context("failed to write to stdout"),
+        })
 }
 
 /// Formats a number with thousands separators, e.g. 131,072.
@@ -230,35 +142,39 @@ pub fn bytes(count: u64) -> String {
     }
 }
 
-pub fn info(message: impl Display) {
-    say!("{message}");
+pub fn info(message: impl Into<Styled>) {
+    to_stderr(message);
 }
 
-pub fn warn(message: impl Display) {
-    say!("{} {message}", yellow("warning:"));
+pub fn warn(message: impl Into<Styled>) {
+    to_stderr(yellow("warning:").then(" ").then(message));
 }
 
 pub fn error(err: &anyhow::Error) {
-    say!("{} {err:#}", red("error:"));
+    to_stderr(red("error:").then(format!(" {err:#}")));
 }
 
 /// Prints `text` between two rules, the first titled `heading`. Fails with [`OutputClosed`]
 /// when the reader has gone away.
 pub fn show_framed(heading: &str, text: &str) -> Result<()> {
-    write_framed(&mut io::stdout().lock(), heading, text, color_enabled())
+    write_framed(&mut stdout().lock(), heading, text, color_enabled())
 }
 
 /// Writes `text` between two rules to `stdout`, the first titled `heading`, and stops at the
 /// first line that can't be written.
-fn write_framed(stdout: &mut impl Write, heading: &str, text: &str, color: bool) -> Result<()> {
+fn write_framed(
+    stdout: &mut Gate<impl Write>,
+    heading: &str,
+    text: &str,
+    color: bool,
+) -> Result<()> {
     const WIDTH: usize = 64;
     let title = format!("── {heading} ");
     let title_rule = "─".repeat(WIDTH.saturating_sub(title.chars().count()));
-    let rule = |text: &str| painted(color, DIM, text);
-    let top = format!("\n{}", rule(&format!("{title}{title_rule}")));
-    let bottom = rule(&"─".repeat(WIDTH));
-    [top.as_str(), text, bottom.as_str()]
-        .into_iter()
+    let top = plain("\n").then(dim(format!("{title}{title_rule}")));
+    let bottom = dim("─".repeat(WIDTH));
+    [top, plain(text), bottom]
+        .iter()
         .try_for_each(|line| write_to_stdout(stdout, line, color))
 }
 
@@ -266,7 +182,7 @@ fn write_framed(stdout: &mut impl Write, heading: &str, text: &str, color: bool)
 /// is when the output goes to a file or a pipe. Fails with [`OutputClosed`] when the reader has
 /// gone away.
 pub fn show_answer(heading: &str, text: &str) -> Result<()> {
-    if io::stdout().is_terminal() {
+    if stdout().is_terminal() {
         show_framed(heading, text)
     } else {
         plain_out(text)
@@ -276,10 +192,11 @@ pub fn show_answer(heading: &str, text: &str) -> Result<()> {
 /// Asks for a follow-up question, trimmed, or `None` at end of input. An empty one means the
 /// user is done, which [`crate::conversation::discuss`] decides.
 pub fn ask_follow_up() -> Result<Option<String>> {
-    read_line(&format!(
-        "Follow-up question {} ›",
-        dim("(Enter to finish)")
-    ))
+    read_line(
+        &plain("Follow-up question ")
+            .then(dim("(Enter to finish)"))
+            .then(" ›"),
+    )
 }
 
 /// Shows an animated progress line on stderr until dropped.
@@ -288,24 +205,25 @@ pub fn ask_follow_up() -> Result<Option<String>> {
 pub struct Spinner(Option<tokio::task::JoinHandle<()>>);
 
 impl Spinner {
-    pub fn start(label: String) -> Self {
-        if !io::stderr().is_terminal() {
-            info(&label);
+    pub fn start(label: impl Into<Styled>) -> Self {
+        let label = label.into();
+        if !stderr().is_terminal() {
+            info(label);
             return Self(None);
         }
-        let label = for_terminal(&label, color_enabled());
+        let color = color_enabled();
         let task = tokio::spawn(async move {
             const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let started = Instant::now();
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
             for frame in FRAMES.iter().cycle() {
                 ticks.tick().await;
-                let elapsed = started.elapsed().as_secs();
-                let _ = write!(
-                    io::stderr(),
-                    "\r{frame} {label} {}",
-                    dim(&format!("{elapsed}s"))
-                );
+                let elapsed = dim(format!("{}s", started.elapsed().as_secs()));
+                let line = plain(format!("{frame} "))
+                    .then(label.clone())
+                    .then(" ")
+                    .then(elapsed);
+                let _ = stderr().put(&line.for_terminal(color).over_the_line());
             }
         });
         Self(Some(task))
@@ -316,21 +234,21 @@ impl Drop for Spinner {
     fn drop(&mut self) {
         if let Some(task) = self.0.take() {
             task.abort();
-            let _ = write!(io::stderr(), "\r\x1b[2K");
+            let _ = stderr().put(&Shown::clearing_the_line());
         }
     }
 }
 
 /// Prompts on stderr and reads a trimmed line, or `None` at end of input.
-pub fn read_line(prompt: &str) -> Result<Option<String>> {
+pub fn read_line(prompt: &Styled) -> Result<Option<String>> {
     let line = prompt_and_read(
-        &mut io::stderr(),
+        &mut stderr(),
         &mut io::stdin().lock(),
         prompt,
         color_enabled(),
     )?;
     if line.is_none() {
-        say!("");
+        to_stderr("");
     }
     Ok(line)
 }
@@ -338,13 +256,12 @@ pub fn read_line(prompt: &str) -> Result<Option<String>> {
 /// Writes `prompt` to `to`, then reads a trimmed line from `from`, or `None` at end of input.
 /// A prompt that can't be written ends here with an error: nobody sees it, so nobody answers.
 fn prompt_and_read(
-    to: &mut impl Write,
+    to: &mut Gate<impl Write>,
     from: &mut impl BufRead,
-    prompt: &str,
+    prompt: &Styled,
     color: bool,
 ) -> Result<Option<String>> {
-    write!(to, "{} ", for_terminal(prompt, color))
-        .and_then(|()| to.flush())
+    to.put(&prompt.clone().then(" ").for_terminal(color))
         .context("failed to show the prompt")?;
     let mut line = String::new();
     let read = from.read_line(&mut line).context("failed to read input")?;
@@ -352,31 +269,17 @@ fn prompt_and_read(
 }
 
 /// Asks a yes/no question. Enter means yes; end of input means no.
-pub fn confirm(question: &str) -> Result<bool> {
+pub fn confirm(text: &str) -> Result<bool> {
     loop {
-        let Some(answer) = read_line(&format!("{question} {}", dim("[Y/n] ›")))? else {
+        let Some(answer) = read_line(&question(text, "[Y/n] ›"))? else {
             return Ok(false);
         };
         match answer.to_lowercase().as_str() {
             "" | "y" | "yes" => return Ok(true),
             "n" | "no" => return Ok(false),
-            _ => say!("Please answer y or n."),
+            _ => to_stderr("Please answer y or n."),
         }
     }
-}
-
-/// Lets the user edit `text` in place on one line. Returns `None` if they
-/// emptied it or pressed Esc.
-pub fn edit_line(label: &str, text: &str) -> Result<Option<String>> {
-    let prompt = inquire::Text::new(label).with_initial_value(text);
-    let edited = match prompt.prompt_skippable() {
-        // Ctrl-C quits at once, as it does elsewhere in the review.
-        Err(inquire::InquireError::OperationInterrupted) => std::process::exit(130),
-        result => result?,
-    };
-    Ok(edited
-        .map(|edited| edited.trim().to_owned())
-        .filter(|edited| !edited.is_empty()))
 }
 
 /// What the tests use to read what a flow says on stderr.
@@ -416,10 +319,9 @@ pub mod test_support {
 
         /// The warnings said, without their `warning:` label.
         pub fn warnings(&self) -> Vec<String> {
-            let label = super::yellow("warning:");
             self.lines()
                 .iter()
-                .filter_map(|line| line.strip_prefix(&format!("{label} ")).map(str::to_owned))
+                .filter_map(|line| line.strip_prefix("warning: ").map(str::to_owned))
                 .collect()
         }
     }
@@ -443,13 +345,7 @@ mod tests {
         let said = test_support::listen();
         info("one");
         warn("two\nlines");
-        assert_eq!(
-            said.lines(),
-            [
-                "one".to_owned(),
-                format!("{} two\nlines", yellow("warning:"))
-            ]
-        );
+        assert_eq!(said.lines(), ["one", "warning: two\nlines"]);
         assert_eq!(said.warnings(), ["two\nlines"]);
         drop(said);
         info("after");
@@ -464,81 +360,26 @@ mod tests {
         let _inner = test_support::listen();
     }
 
-    /// What [`for_terminal`] makes of `text`.
-    fn shown(text: &str, color: bool) -> String {
-        for_terminal(text, color).to_string()
-    }
-
-    #[test]
-    fn keeps_only_the_styles_it_writes_itself() {
-        for style in STYLES {
-            let painted = format!("{style}text{RESET}");
-            assert_eq!(shown(&painted, true), painted);
-            assert_eq!(
-                shown(&painted, false),
-                safe_text::escaped(&painted),
-                "without color, a style is only text"
-            );
-            assert!(!shown(&painted, false).contains('\x1b'));
-        }
-    }
-
-    #[test]
-    fn escapes_every_other_sequence_with_or_without_color() {
-        for color in [true, false] {
-            for (text, wanted) in [
-                ("\x1b[2Jx", "\\033[2Jx"),
-                ("\x1b[8mhidden", "\\033[8mhidden"),
-                ("\x1b[1;31mx", "\\033[1;31mx"),
-                ("\x1b]0;title\x07", "\\033]0;title\\a"),
-                ("\u{9b}2J", "\\302\\2332J"),
-                ("end\x1b", "end\\033"),
-                ("over\rwrite", "over\\rwrite"),
-                ("rev\u{202e}x", "rev\\342\\200\\256x"),
-            ] {
-                assert_eq!(shown(text, color), wanted, "{text:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn handles_an_allowed_style_next_to_a_forbidden_sequence() {
-        assert_eq!(
-            shown("\x1b[1m\x1b[2Jbold\x1b[0m", true),
-            "\x1b[1m\\033[2Jbold\x1b[0m"
-        );
-        assert_eq!(
-            shown("a\x1b[33mæøå\nb\x1b[0m\tc", true),
-            "a\x1b[33mæøå\nb\x1b[0m\tc"
-        );
-    }
-
-    #[test]
-    fn keeps_text_that_is_safe_already_with_or_without_color() {
-        for color in [true, false] {
-            for text in [
-                "æøå\nline\tfour",
-                "feat: add a greeting\n\nSays hei 👋🏽, and \\033 as text.",
-                "",
-            ] {
-                assert_eq!(shown(text, color), text, "{text:?}");
-            }
-        }
-    }
-
-    /// What [`write_line`] writes for `line`.
-    fn written(line: &str, color: bool) -> String {
-        let mut to = Vec::new();
-        write_line(&mut to, line, color).expect("a Vec takes any write");
-        String::from_utf8(to).expect("for_terminal writes UTF-8")
+    /// What the gate writes for `line`, as a whole line.
+    fn written(line: impl Into<Styled>, color: bool) -> String {
+        let mut to = Gate::to(Vec::new());
+        to.line(&line.into().for_terminal(color))
+            .expect("a Vec takes any write");
+        String::from_utf8(to.stream().clone()).expect("for_terminal writes UTF-8")
     }
 
     #[test]
     fn writes_its_own_styles_once_with_color() {
-        let rule = format!("{DIM}── Proposed commit message ──{RESET}");
-        assert_eq!(written(&rule, true), format!("{rule}\n"));
-        let row = format!("* fake  {DIM}loaded, 4,096 tokens of context{RESET}");
-        assert_eq!(written(&row, true), format!("{row}\n"));
+        let rule = dim("── Proposed commit message ──");
+        assert_eq!(
+            written(rule, true),
+            "\x1b[2m── Proposed commit message ──\x1b[0m\n"
+        );
+        let row = plain("* fake  ").then(dim("loaded, 4,096 tokens of context"));
+        assert_eq!(
+            written(row, true),
+            "* fake  \x1b[2mloaded, 4,096 tokens of context\x1b[0m\n"
+        );
     }
 
     #[test]
@@ -617,30 +458,35 @@ mod tests {
 
     #[test]
     fn writes_a_line_to_a_reader_that_is_there() {
-        let mut stdout = Vec::new();
-        write_to_stdout(&mut stdout, "one\ntwo", false).unwrap();
-        assert_eq!(stdout, b"one\ntwo\n");
+        let mut stdout = Gate::to(Vec::new());
+        write_to_stdout(&mut stdout, &plain("one\ntwo"), false).unwrap();
+        assert_eq!(stdout.stream(), b"one\ntwo\n");
     }
 
     #[test]
     fn a_broken_pipe_means_the_reader_has_gone_away() {
-        let err = write_to_stdout(&mut Closing::at_once(io::ErrorKind::BrokenPipe), "x", true)
-            .unwrap_err();
+        let err = write_to_stdout(
+            &mut Gate::to(Closing::at_once(io::ErrorKind::BrokenPipe)),
+            &plain("x"),
+            true,
+        )
+        .unwrap_err();
         assert_eq!(err.downcast_ref::<OutputClosed>(), Some(&OutputClosed));
     }
 
     #[test]
     fn a_broken_pipe_in_the_middle_of_a_line_means_the_same() {
-        let mut stdout = Closing::after(3, io::ErrorKind::BrokenPipe);
-        let err = write_to_stdout(&mut stdout, "a long line", false).unwrap_err();
+        let mut stdout = Gate::to(Closing::after(3, io::ErrorKind::BrokenPipe));
+        let err = write_to_stdout(&mut stdout, &plain("a long line"), false).unwrap_err();
         assert!(err.is::<OutputClosed>());
-        assert_eq!(stdout.taken, b"a l");
+        assert_eq!(stdout.stream().taken, b"a l");
     }
 
     #[test]
     fn no_other_failure_means_the_reader_has_gone_away() {
         for kind in OTHER_FAILURES {
-            let err = write_to_stdout(&mut Closing::at_once(kind), "x", false).unwrap_err();
+            let err = write_to_stdout(&mut Gate::to(Closing::at_once(kind)), &plain("x"), false)
+                .unwrap_err();
             assert!(!err.is::<OutputClosed>(), "{kind}");
             assert_eq!(err.to_string(), "failed to write to stdout", "{kind}");
             let cause = err
@@ -652,17 +498,21 @@ mod tests {
 
     #[test]
     fn a_closed_output_stays_one_with_context_around_it() {
-        let err = write_to_stdout(&mut Closing::at_once(io::ErrorKind::BrokenPipe), "x", false)
-            .context("nothing was changed")
-            .unwrap_err();
+        let err = write_to_stdout(
+            &mut Gate::to(Closing::at_once(io::ErrorKind::BrokenPipe)),
+            &plain("x"),
+            false,
+        )
+        .context("nothing was changed")
+        .unwrap_err();
         assert!(err.is::<OutputClosed>());
     }
 
     /// What [`write_framed`] writes for the frame of "text" under "Head".
     fn frame() -> String {
-        let mut stdout = Vec::new();
+        let mut stdout = Gate::to(Vec::new());
         write_framed(&mut stdout, "Head", "text", false).unwrap();
-        String::from_utf8(stdout).unwrap()
+        String::from_utf8(stdout.stream().clone()).unwrap()
     }
 
     #[test]
@@ -676,11 +526,11 @@ mod tests {
     fn dims_the_rules_of_a_frame_with_color_and_only_then() {
         let top = format!("── Head {}", "─".repeat(64 - "── Head ".chars().count()));
         let rule = "─".repeat(64);
-        let mut stdout = Vec::new();
+        let mut stdout = Gate::to(Vec::new());
         write_framed(&mut stdout, "Head", "text", true).unwrap();
         assert_eq!(
-            String::from_utf8(stdout).unwrap(),
-            format!("\n{DIM}{top}{RESET}\ntext\n{DIM}{rule}{RESET}\n")
+            String::from_utf8(stdout.stream().clone()).unwrap(),
+            format!("\n\x1b[2m{top}\x1b[0m\ntext\n\x1b[2m{rule}\x1b[0m\n")
         );
     }
 
@@ -688,19 +538,23 @@ mod tests {
     fn stops_a_frame_at_the_first_line_that_cant_be_written() {
         let whole = frame().len();
         for room in 0..whole {
-            let mut stdout = Closing::after(room, io::ErrorKind::BrokenPipe);
+            let mut stdout = Gate::to(Closing::after(room, io::ErrorKind::BrokenPipe));
             let err = write_framed(&mut stdout, "Head", "text", false).unwrap_err();
             assert!(err.is::<OutputClosed>(), "room for {room} of {whole} bytes");
-            assert_eq!(stdout.failures, 1, "room for {room} of {whole} bytes");
+            assert_eq!(
+                stdout.stream().failures,
+                1,
+                "room for {room} of {whole} bytes"
+            );
         }
-        let mut stdout = Closing::after(whole, io::ErrorKind::BrokenPipe);
+        let mut stdout = Gate::to(Closing::after(whole, io::ErrorKind::BrokenPipe));
         write_framed(&mut stdout, "Head", "text", false).unwrap();
-        assert_eq!(stdout.failures, 0);
+        assert_eq!(stdout.stream().failures, 0);
     }
 
     #[test]
     fn a_frame_fails_for_other_reasons_too_without_saying_the_reader_is_gone() {
-        let mut stdout = Closing::at_once(io::ErrorKind::PermissionDenied);
+        let mut stdout = Gate::to(Closing::at_once(io::ErrorKind::PermissionDenied));
         let err = write_framed(&mut stdout, "Head", "text", false).unwrap_err();
         assert!(!err.is::<OutputClosed>());
     }
@@ -708,25 +562,6 @@ mod tests {
     #[test]
     fn exits_with_the_status_a_shell_reports_for_git_killed_by_sigpipe() {
         assert_eq!(OutputClosed::EXIT_STATUS, 128 + 13);
-    }
-
-    #[test]
-    fn gives_a_child_the_stream_it_clones_and_keeps_that_stream_open() {
-        let (mut reader, mut writer) = io::pipe().unwrap();
-        let stdout = stdio_cloned_from(writer.as_fd()).unwrap();
-
-        let status = std::process::Command::new("sh")
-            .args(["-c", "echo from the child"])
-            .stdout(stdout)
-            .status()
-            .unwrap();
-        writeln!(writer, "from the owner").unwrap();
-        drop(writer);
-
-        assert!(status.success());
-        let mut read = String::new();
-        io::Read::read_to_string(&mut reader, &mut read).unwrap();
-        assert_eq!(read, "from the child\nfrom the owner\n");
     }
 
     #[test]
@@ -742,26 +577,27 @@ mod tests {
             ("no", "no"),
             (" é ø\r\n", "é ø"),
         ] {
-            let mut asked = Vec::new();
-            let line = prompt_and_read(&mut asked, &mut typed.as_bytes(), "Go?", false).unwrap();
+            let mut asked = Gate::to(Vec::new());
+            let line =
+                prompt_and_read(&mut asked, &mut typed.as_bytes(), &plain("Go?"), false).unwrap();
             assert_eq!(line.as_deref(), Some(answer), "{typed:?}");
-            assert_eq!(asked, b"Go? ");
+            assert_eq!(asked.stream(), b"Go? ");
         }
     }
 
     #[test]
     fn reads_nothing_at_the_end_of_input() {
-        let mut asked = Vec::new();
-        let line = prompt_and_read(&mut asked, &mut "".as_bytes(), "Go?", false).unwrap();
+        let mut asked = Gate::to(Vec::new());
+        let line = prompt_and_read(&mut asked, &mut "".as_bytes(), &plain("Go?"), false).unwrap();
         assert_eq!(line, None);
-        assert_eq!(asked, b"Go? ");
+        assert_eq!(asked.stream(), b"Go? ");
     }
 
     #[test]
     fn escapes_the_prompt_it_shows() {
-        let mut asked = Vec::new();
-        prompt_and_read(&mut asked, &mut "\n".as_bytes(), "x\x1b[2J", true).unwrap();
-        assert_eq!(asked, b"x\\033[2J ");
+        let mut asked = Gate::to(Vec::new());
+        prompt_and_read(&mut asked, &mut "\n".as_bytes(), &plain("x\x1b[2J"), true).unwrap();
+        assert_eq!(asked.stream(), b"x\\033[2J ");
     }
 
     #[test]
@@ -771,8 +607,13 @@ mod tests {
             .chain([io::ErrorKind::BrokenPipe]);
         for kind in kinds {
             let mut typed = io::Cursor::new("yes\n");
-            let err =
-                prompt_and_read(&mut Closing::at_once(kind), &mut typed, "Go?", false).unwrap_err();
+            let err = prompt_and_read(
+                &mut Gate::to(Closing::at_once(kind)),
+                &mut typed,
+                &plain("Go?"),
+                false,
+            )
+            .unwrap_err();
             assert_eq!(err.to_string(), "failed to show the prompt", "{kind}");
             assert_eq!(typed.position(), 0, "{kind}: the answer was waited for");
         }
@@ -781,16 +622,22 @@ mod tests {
     #[test]
     fn ends_with_an_error_when_the_prompt_cant_be_flushed() {
         let mut typed = io::Cursor::new("yes\n");
-        let err = prompt_and_read(&mut FlushFails, &mut typed, "Go?", false).unwrap_err();
+        let err = prompt_and_read(&mut Gate::to(FlushFails), &mut typed, &plain("Go?"), false)
+            .unwrap_err();
         assert_eq!(err.to_string(), "failed to show the prompt");
         assert_eq!(typed.position(), 0);
     }
 
     #[test]
     fn ends_with_an_error_when_the_input_cant_be_read() {
-        let mut asked = Vec::new();
-        let err =
-            prompt_and_read(&mut asked, &mut [0xff, b'\n'].as_slice(), "Go?", false).unwrap_err();
+        let mut asked = Gate::to(Vec::new());
+        let err = prompt_and_read(
+            &mut asked,
+            &mut [0xff, b'\n'].as_slice(),
+            &plain("Go?"),
+            false,
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), "failed to read input");
     }
 

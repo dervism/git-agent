@@ -18,7 +18,59 @@ pub use terminal::Terminal;
 /// and ask follow-up questions.
 pub trait Person: Discussant {
     /// The line the person types at `prompt`, or `None` at end of input.
-    fn typed_at(&self, prompt: &str) -> Result<Option<String>>;
+    fn typed_at(&self, prompt: &ui::Styled) -> Result<Option<String>>;
+
+    /// Tells the person what a review has to say while they decide, and what the command settles
+    /// from their decision before it acts on it, such as the commits a split will make: the
+    /// proposal or plan, and the notes, warnings and errors about it. What a command says about
+    /// its run, such as its progress or what it found or did, goes to `ui` as before. Fails with
+    /// [`ui::OutputClosed`] when a proposal can't reach them, as when the program that reads the
+    /// output has gone away.
+    fn tell(&self, told: Told<'_>) -> Result<()>;
+}
+
+impl dyn Person + '_ {
+    /// Warns the person about what they are deciding.
+    pub fn warn(&self, warning: impl Into<ui::Styled>) -> Result<()> {
+        self.tell(Told::Warning(warning.into()))
+    }
+
+    /// Tells the person a line about what they are deciding.
+    pub fn note(&self, note: impl Into<ui::Styled>) -> Result<()> {
+        self.tell(Told::Note(note.into()))
+    }
+
+    /// Asks `question` until `read` makes an answer of the line the person typed, telling them
+    /// `again` after each line it can't. `None` at the end of their input.
+    pub fn ask_until<T>(
+        &self,
+        question: &ui::Styled,
+        read: fn(&str) -> Option<T>,
+        again: &str,
+    ) -> Result<Option<T>> {
+        loop {
+            let Some(typed) = self.typed_at(question)? else {
+                return Ok(None);
+            };
+            match read(&typed) {
+                Some(answer) => return Ok(Some(answer)),
+                None => self.note(again)?,
+            }
+        }
+    }
+}
+
+/// What a review tells the person, besides what it asks them.
+pub enum Told<'a> {
+    /// A proposal, or a plan, framed under its heading.
+    Proposal {
+        heading: &'a str,
+        text: &'a str,
+    },
+    /// A line about the review, such as its help.
+    Note(ui::Styled),
+    Warning(ui::Styled),
+    Error(&'a anyhow::Error),
 }
 
 /// What a review shows, and the choices that accept the proposal besides
@@ -206,17 +258,17 @@ pub fn ask_action<T: Copy + PartialEq>(
             Typed::Action(action) => return Ok(action),
             Typed::FeedbackToFollow => {
                 let feedback = person
-                    .typed_at("What should change? ›")?
+                    .typed_at(&"What should change? ›".into())?
                     .unwrap_or_default();
                 if !feedback.is_empty() {
                     return Ok(Action::Refine(feedback));
                 }
             }
-            Typed::Help => ui::info(help(review)),
+            Typed::Help => person.tell(Told::Note(help(review).into()))?,
             Typed::Nothing => {}
-            Typed::Unknown(word) => ui::info(format!(
-                "Unknown choice {word:?}. Type {HELP_ALIAS} for help."
-            )),
+            Typed::Unknown(word) => person.tell(Told::Note(
+                format!("Unknown choice {word:?}. Type {HELP_ALIAS} for help.").into(),
+            ))?,
         }
     }
 }
@@ -240,20 +292,13 @@ pub fn accepted<T: Copy>(review: &Review<T>, choice: &str) -> Option<T> {
 }
 
 /// The choices and keys a review offers, each with its letter in bold.
-fn menu<T>(review: &Review<T>) -> String {
-    let mut items: Vec<String> = menu_words(review)
-        .into_iter()
-        .map(|word| {
-            let letter = first_letter(word);
-            format!(
-                "{}{}",
-                ui::bold(&format!("[{letter}]")),
-                &word[letter.len()..]
-            )
-        })
-        .collect();
-    items.push(ui::dim(&format!("[{HELP_ALIAS}]")));
-    format!("{} ›", items.join("  "))
+fn menu<T>(review: &Review<T>) -> ui::Styled {
+    let items = menu_words(review).into_iter().map(|word| {
+        let letter = first_letter(word);
+        ui::bold(format!("[{letter}]")).then(&word[letter.len()..])
+    });
+    let help = ui::dim(format!("[{HELP_ALIAS}]"));
+    ui::Styled::joined(items.chain([help]), "  ").then(" ›")
 }
 
 /// The words of the menu: the review's accept choices, then the keys it shows.
@@ -311,14 +356,27 @@ fn same_as(key: Key, word: &str) -> String {
 /// What the tests of the reviews share.
 #[cfg(test)]
 pub mod test_support {
-    use super::{Action, Choice, Decline, Key, Person, Review, ask_action};
+    use super::{Action, Choice, Decline, Key, Person, Review, Told, ask_action};
     use anyhow::Result;
 
-    pub use crate::conversation::test_support::ScriptedPerson;
+    pub use crate::conversation::test_support::{Heard, ScriptedPerson};
 
     impl Person for ScriptedPerson {
-        fn typed_at(&self, _prompt: &str) -> Result<Option<String>> {
+        fn typed_at(&self, _prompt: &crate::ui::Styled) -> Result<Option<String>> {
             Ok(self.next_line())
+        }
+
+        /// A proposal counts as shown, as an answer does; a note, a warning or an error is kept
+        /// as its text.
+        fn tell(&self, told: Told<'_>) -> Result<()> {
+            let heard = match told {
+                Told::Proposal { heading, text } => return self.show(heading, text),
+                Told::Note(note) => Heard::Note(note.text()),
+                Told::Warning(warning) => Heard::Warning(warning.text()),
+                Told::Error(err) => Heard::Error(format!("{err:#}")),
+            };
+            self.hear(heard);
+            Ok(())
         }
     }
 
@@ -414,7 +472,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{REVIEW, declining_with};
+    use super::test_support::{Heard, REVIEW, declining_with};
     use super::*;
     use crate::conversation::test_support::ScriptedPerson;
 
@@ -422,6 +480,19 @@ mod tests {
         let person = ScriptedPerson::typing(lines);
         let action = ask_action(&REVIEW, &person).unwrap();
         (action, person.lines_left())
+    }
+
+    /// The person is told the help at `?`, and what to type after a word the review doesn't
+    /// know, through the port.
+    #[test]
+    fn tells_the_person_the_help_and_about_an_unknown_word() {
+        let person = ScriptedPerson::typing(&["?", "maybe", "q"]);
+
+        assert_eq!(ask_action(&REVIEW, &person).unwrap(), Action::Quit);
+
+        let unknown = "Unknown choice \"maybe\". Type ? for help.".to_owned();
+        let told = [Heard::Note(help(&REVIEW)), Heard::Note(unknown)];
+        assert_eq!(person.heard(), told);
     }
 
     #[test]
@@ -447,7 +518,7 @@ mod tests {
             menu_words(&REVIEW),
             ["create", "draft", "edit", "regenerate", "feedback", "quit"]
         );
-        let menu = menu(&REVIEW);
+        let menu = menu(&REVIEW).text();
         for item in ["[c]", "reate", "[d]", "raft", "[q]", "uit", "[?]"] {
             assert!(menu.contains(item), "{item:?} in {menu:?}");
         }

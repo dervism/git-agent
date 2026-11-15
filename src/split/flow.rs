@@ -17,7 +17,7 @@ use crate::conversation::{
 use crate::delivery::{NewCommit, commit, push, refuse_unknown_commit_args};
 use crate::git::worktree::TempWorktree;
 use crate::git::{Changes, Repo, Scope, names};
-use crate::review::{self, Action, Choice, Decline, Person, Review, Revisions, Terminal};
+use crate::review::{self, Action, Choice, Decline, Person, Review, Revisions, Terminal, Told};
 use crate::secrets::{Checks, Scanned, Wording, check_changes, redact, report_secrets};
 use crate::server::{Message, ModelServer};
 use crate::staging::{self, Purpose, Staged};
@@ -248,7 +248,7 @@ fn finish(
     const NOT_PUSHED: &str = "the commits were made, but not pushed";
 
     if outcome.made > 0 {
-        ui::info(ui::green(&format!("\n✅ Made {} commit(s):", outcome.made)));
+        ui::info(ui::green(format!("\n✅ Made {} commit(s):", outcome.made)));
         for line in repo.recent_commits(outcome.made)?.iter().rev() {
             ui::info(format!("   {line}"));
         }
@@ -380,6 +380,15 @@ impl<S: ModelServer> Splitter<'_, S> {
         split::show(plan, &self.work.files, self.units)
     }
 
+    /// Shows the person `plan` under `heading`.
+    fn show_plan(&self, heading: &str, plan: &Plan) -> Result<()> {
+        let text = self.show(plan);
+        self.person.tell(Told::Proposal {
+            heading,
+            text: &text,
+        })
+    }
+
     /// The plan to carry out, and how it was accepted, or `None` if nothing should be
     /// committed.
     async fn accepted_plan(
@@ -388,11 +397,11 @@ impl<S: ModelServer> Splitter<'_, S> {
     ) -> Result<Option<(Plan, PlanAcceptance)>> {
         let plan = self.new_plan(conversation).await?;
         if self.args.commit {
-            ui::show_framed(PLAN_REVIEW.heading, &self.show(&plan))?;
+            self.show_plan(PLAN_REVIEW.heading, &plan)?;
             return Ok(Some((plan, PlanAcceptance::CommitAll)));
         }
         if !io::stdin().is_terminal() {
-            ui::show_framed(PLAN_REVIEW.heading, &self.show(&plan))?;
+            self.show_plan(PLAN_REVIEW.heading, &plan)?;
             ui::info(ui::dim(
                 "Input is not a terminal, so not asking for review. \
                  Use --commit to make these commits directly.",
@@ -417,8 +426,16 @@ impl<S: ModelServer> Splitter<'_, S> {
             self.units,
             &self.work.names_in_head,
         );
-        report_merged(&ordered.notes, "they use each other's new files");
+        self.warn_merged(&ordered.notes, "they use each other's new files")?;
         Ok(ordered.plan)
+    }
+
+    /// Warns the person which commits of the plan, or of the commits to make, were merged, and
+    /// `why`.
+    fn warn_merged(&self, merged: &[String], why: &str) -> Result<()> {
+        merged
+            .iter()
+            .try_for_each(|note| self.person.warn(format!("{note}: {why}")))
     }
 
     /// A plan revised with the user's feedback, in the order the model gives,
@@ -452,29 +469,40 @@ impl<S: ModelServer> Splitter<'_, S> {
             }
         };
         if settled.missing.len() >= ASK_AGAIN_MISSING {
-            ui::info(ui::dim(&format!(
-                "   The plan left out {} of {} parts; asking the model to place them.",
-                settled.missing.len(),
-                self.units.len()
-            )));
-            let again =
-                prompt::complete_plan(conversation, &reply, &settled.missing, &settled.repeated);
-            let completed = generate_message(self.server, self.model, &again)
-                .await
-                .and_then(|reply| split::parse_plan(&reply, &self.work.files, self.units));
-            // Keep whichever plan leaves out fewer parts.
-            match completed {
-                Ok(completed) if completed.missing.len() < settled.missing.len() => {
-                    settled = completed
-                }
-                Ok(_) => {}
-                Err(err) => ui::warn(format!("{err:#}; keeping the first plan")),
-            }
+            settled = self.completed(conversation, &reply, settled).await?;
         }
         for note in settled.notes {
-            ui::warn(note);
+            self.person.warn(note)?;
         }
         Ok(settled.plan)
+    }
+
+    /// `settled`, the plan of `reply`, or the plan the model makes when asked to place the parts
+    /// `settled` left out, if that one leaves out fewer; on a tie, `settled`.
+    async fn completed(
+        &self,
+        conversation: &[Message],
+        reply: &str,
+        settled: split::Settled,
+    ) -> Result<split::Settled> {
+        self.person.note(ui::dim(format!(
+            "   The plan left out {} of {} parts; asking the model to place them.",
+            settled.missing.len(),
+            self.units.len()
+        )))?;
+        let again = prompt::complete_plan(conversation, reply, &settled.missing, &settled.repeated);
+        let completed = generate_message(self.server, self.model, &again)
+            .await
+            .and_then(|reply| split::parse_plan(&reply, &self.work.files, self.units));
+        match completed {
+            Ok(completed) if completed.missing.len() < settled.missing.len() => Ok(completed),
+            Ok(_) => Ok(settled),
+            Err(err) => {
+                self.person
+                    .warn(format!("{err:#}; keeping the first plan"))?;
+                Ok(settled)
+            }
+        }
     }
 
     /// Lets the user review the plan until they accept or quit it. Returns
@@ -485,7 +513,7 @@ impl<S: ModelServer> Splitter<'_, S> {
         conversation: &[Message],
     ) -> Result<Option<(Plan, PlanAcceptance)>> {
         loop {
-            ui::show_framed(PLAN_REVIEW.heading, &self.show(&plan))?;
+            self.show_plan(PLAN_REVIEW.heading, &plan)?;
             let revised = match review::ask_action(&PLAN_REVIEW, self.person)? {
                 Action::Accept(acceptance) => return Ok(Some((plan, acceptance))),
                 Action::Quit => return Ok(None),
@@ -496,11 +524,23 @@ impl<S: ModelServer> Splitter<'_, S> {
                     .await
                     .map(Some),
             };
-            // A failed edit or generation keeps the current plan so the review can go on.
-            match revised {
-                Ok(Some(revised)) => plan = revised,
-                Ok(None) => ui::warn("the edited plan has no commits; keeping the previous one"),
-                Err(err) => ui::error(&err),
+            plan = self.revised_or_kept(plan, revised)?;
+        }
+    }
+
+    /// The `revised` plan, or else `plan`, after telling the person why: an edit that left no
+    /// commits, or a revision that failed. Either way the review can go on.
+    fn revised_or_kept(&self, plan: Plan, revised: Result<Option<Plan>>) -> Result<Plan> {
+        match revised {
+            Ok(Some(revised)) => Ok(revised),
+            Ok(None) => {
+                self.person
+                    .warn("the edited plan has no commits; keeping the previous one")?;
+                Ok(plan)
+            }
+            Err(err) => {
+                self.person.tell(Told::Error(&err))?;
+                Ok(plan)
             }
         }
     }
@@ -511,9 +551,15 @@ impl<S: ModelServer> Splitter<'_, S> {
             "GIT_AGENT_SPLIT_PLAN",
             &split::to_text(plan, &self.work.files, self.units),
         )?;
-        let (edited, notes) = split::from_text(&text, &self.work.files, self.units);
+        self.edited_plan(&text)
+    }
+
+    /// The plan the person wrote in `text`, after warning them about what it got wrong, or
+    /// `None` when it has no commits.
+    fn edited_plan(&self, text: &str) -> Result<Option<Plan>> {
+        let (edited, notes) = split::from_text(text, &self.work.files, self.units);
         for note in notes {
-            ui::warn(note);
+            self.person.warn(note)?;
         }
         Ok((!edited.commits.is_empty()).then_some(edited))
     }
@@ -529,21 +575,21 @@ impl<S: ModelServer> Splitter<'_, S> {
             &self.work.files,
             self.units,
         )?;
-        report_merged(&rehearsed.merge_notes, "they can't be made one at a time");
+        self.warn_merged(&rehearsed.merge_notes, "they can't be made one at a time")?;
         let prepared = match self.build_check() {
             Some(check) => self.run_check(&rehearsed, &check).await?,
             None => {
                 if rehearsed.plan.commits.len() > 1 {
-                    ui::info(ui::dim(
+                    self.person.note(ui::dim(
                         "   These commits weren't built. `--check <COMMAND>` builds each one \
                          first, and merges those that fail.",
-                    ));
+                    ))?;
                 }
                 rehearsed
             }
         };
         if prepared.plan.commits.len() < plan.commits.len() {
-            ui::show_framed("Commits to make", &self.show(&prepared.plan))?;
+            self.show_plan("Commits to make", &prepared.plan)?;
         }
         Ok(prepared)
     }
@@ -567,26 +613,26 @@ impl<S: ModelServer> Splitter<'_, S> {
         let head = &self.work.snapshot.head;
         let worktree = TempWorktree::add(self.repo, head)?;
         let checks = check::check_trees(&worktree, build_check, head, &rehearsed.trees, |step| {
-            ui::info(ui::dim(&check_progress(step)));
+            ui::info(ui::dim(check_progress(step)));
         })
         .await?;
         drop(worktree);
         for (commit, result) in rehearsed.plan.commits.iter().zip(&checks) {
             if let CommitCheck::Fail(output) = result {
-                ui::warn(format!(
+                self.person.warn(format!(
                     "\"{}\" fails `{}`, so it joins the next commit: {}",
                     commit.title,
                     build_check.command,
                     check::reason(output)
-                ));
+                ))?;
             }
         }
         let passed: Vec<bool> = checks.iter().map(CommitCheck::passed).collect();
         let checked = rehearsed.after_check(&passed);
-        report_merged(
+        self.warn_merged(
             &checked.merge_notes,
             "the earlier ones don't pass on their own",
-        );
+        )?;
         Ok(checked)
     }
 
@@ -729,7 +775,7 @@ impl<S: ModelServer> Splitter<'_, S> {
                 planned.title
             ));
             let files = split::files_of(planned, &self.work.files, self.units);
-            ui::info(ui::dim(&format!("   {}", files.join(", "))));
+            ui::info(ui::dim(format!("   {}", files.join(", "))));
             self.ensure_head_is(&parent)?;
             let (patch, tree) = stage_commit(self, index, planned, &parent, &committed)
                 .with_context(|| {
@@ -821,7 +867,7 @@ impl<S: ModelServer> Splitter<'_, S> {
         let kind = kinds::kind_of(planned, &self.work.files, self.units);
         let message = commit_message(self.server, self.model, &conversation).await?;
         let message = kinds::with_type(&message, kind);
-        review::show_proposal(&SPLIT_COMMIT_REVIEW, &message)?;
+        review::show_proposal(&SPLIT_COMMIT_REVIEW, &message, self.person)?;
         Ok(Some((message, conversation)))
     }
 }
@@ -853,18 +899,11 @@ fn check_progress(step: Progress) -> String {
     }
 }
 
-/// Tells the user which commits were merged, and `why`.
-fn report_merged(merged: &[String], why: &str) {
-    for note in merged {
-        ui::warn(format!("{note}: {why}"));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::OnSecrets;
-    use crate::conversation::test_support::{ScriptedPerson, configured};
+    use crate::conversation::test_support::{Heard, ScriptedPerson, configured};
     use crate::git::test_support::{
         isolated_repo, numbered_lines, run, short_head, with_submodule,
     };
@@ -1010,16 +1049,28 @@ mod tests {
     /// Runs `with` on a splitter of the changes staged in `staged`, whose model plans
     /// `plan` and whose person types `lines`, and returns what is left.
     async fn with_a_splitter<R>(
-        (_dir, repo): (TempDir, Repo),
+        staged: (TempDir, Repo),
         plan: &str,
         lines: &[&str],
         with: impl AsyncFnOnce(&Splitter<'_, FakeServer<'_>>) -> R,
     ) -> (R, usize) {
+        let server = planning(plan);
+        let (result, person) = heard_by_a_splitter(staged, &server, lines, with).await;
+        (result, person.lines_left())
+    }
+
+    /// Runs `with` as [`with_a_splitter`] does, with `server` as the model, and returns the
+    /// person, who kept what they heard.
+    async fn heard_by_a_splitter<R>(
+        (_dir, repo): (TempDir, Repo),
+        server: &FakeServer<'_>,
+        lines: &[&str],
+        with: impl AsyncFnOnce(&Splitter<'_, FakeServer<'_>>) -> R,
+    ) -> (R, ScriptedPerson) {
         let args = args(true, None);
         let config = Config::default();
         let work = changes_to_split(&repo, &args, &config).unwrap().unwrap();
         let units = split::describe(&work.files, 100_000).unwrap().units;
-        let server = ScriptedModel::new(plan, "feat: x").server();
         let person = ScriptedPerson::typing(lines);
         let splitter = Splitter {
             repo: &repo,
@@ -1027,12 +1078,266 @@ mod tests {
             args: &args,
             work: &work,
             units: &units,
-            server: &server,
+            server,
             model: &configured(100_000),
             person: &person,
         };
         let result = with(&splitter).await;
-        (result, person.lines_left())
+        (result, person)
+    }
+
+    /// What the person hears, and in what order, when they type `lines` at the review of the
+    /// plan `server` makes for the changes `staged`.
+    async fn heard_at_the_plan(
+        staged: (TempDir, Repo),
+        server: &FakeServer<'_>,
+        lines: &[&str],
+    ) -> Vec<Heard> {
+        let (_, person) = heard_by_a_splitter(staged, server, lines, async |splitter| {
+            let conversation = [Message::system(prompt::SPLIT_PROMPT)];
+            let plan = splitter.new_plan(&conversation).await.unwrap();
+            splitter.review_plan(plan, &conversation).await.unwrap()
+        })
+        .await;
+        person.heard()
+    }
+
+    /// A model that plans `plan`, and writes "feat: x" for each message.
+    fn planning(plan: &str) -> FakeServer<'_> {
+        ScriptedModel::new(plan, "feat: x").server()
+    }
+
+    /// What was heard, a line each: the text of a note, a warning or an error after its kind, and
+    /// the heading of what was shown.
+    fn lines_heard(heard: &[Heard]) -> Vec<String> {
+        heard
+            .iter()
+            .map(|heard| match heard {
+                Heard::Shown { heading, .. } => format!("shown: {heading}"),
+                Heard::Note(note) => format!("note: {note}"),
+                Heard::Warning(warning) => format!("warning: {warning}"),
+                Heard::Error(err) => format!("error: {err}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn warns_about_a_plan_that_names_changes_twice_or_not_at_all_before_showing_it() {
+        let plan = r#"{"commits":[{"title":"Update the readme","units":[1]},
+            {"title":"Add uses","units":[3,1]},{"title":"Add defs","units":[2,9]}]}"#;
+        let heard = heard_at_the_plan(staged_three_parts(), &planning(plan), &["q"]).await;
+        assert_eq!(
+            lines_heard(&heard),
+            [
+                "warning: the plan named changes that don't exist: 9",
+                "warning: the plan put changes in more than one commit: 1; each stays in the first",
+                &format!("shown: {}", PLAN_REVIEW.heading),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tells_the_person_it_asks_again_for_the_parts_a_plan_left_out() {
+        let plan = r#"{"commits":[{"title":"Update the readme","units":[1]}]}"#;
+        let heard = heard_at_the_plan(staged_two_more_parts(), &planning(plan), &["q"]).await;
+        assert_eq!(
+            lines_heard(&heard),
+            [
+                "note:    The plan left out 4 of 5 parts; asking the model to place them.",
+                "warning: the plan left out changes 2, 3, 4, 5; they joined the commit with \
+                 the rest of their file, or a last commit",
+                &format!("shown: {}", PLAN_REVIEW.heading),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn warns_about_commits_that_need_each_other_in_a_new_and_a_regenerated_plan() {
+        let staged = staged_files_that_need_each_other();
+        let heard = heard_at_the_plan(staged, &planning(A_THEN_B), &["r", "q"]).await;
+        let merged = "warning: \"Add a\" and \"Add b\" became one commit: they use each \
+                      other's new files";
+        let shown = format!("shown: {}", PLAN_REVIEW.heading);
+        assert_eq!(lines_heard(&heard), [merged, &shown, merged, &shown]);
+    }
+
+    #[tokio::test]
+    async fn tells_the_person_a_new_plan_failed_and_keeps_showing_the_plan() {
+        let server = FakeServer::replying_in_turn(&[DOCS_USES_DEFS]);
+        let heard = heard_at_the_plan(staged_three_parts(), &server, &["r", "q"]).await;
+        let shown = format!("shown: {}", PLAN_REVIEW.heading);
+        let heard = lines_heard(&heard);
+        assert_eq!(heard.len(), 3, "{heard:?}");
+        assert_eq!((&heard[0], &heard[2]), (&shown, &shown));
+        let failed = heard[1].starts_with("error: ") && heard[1].contains("the server went away");
+        assert!(failed, "{heard:?}");
+    }
+
+    /// The plan that places more parts wins: the second when it places more, and otherwise the
+    /// first: when the second places as many, quietly, and when it can't be read, with a warning.
+    #[tokio::test]
+    async fn keeps_the_plan_that_leaves_out_fewer_parts() {
+        let whole = r#"{"commits":[{"title":"Add the rest","units":[2,3,4,5]},
+            {"title":"Update the readme","units":[1]}]}"#;
+        let (plan, heard) = planned_after_asking_again(whole).await;
+        assert_eq!(plan.titles(), ["Add the rest", "Update the readme"]);
+        assert_eq!(heard, [LEFT_OUT_4_OF_5]);
+
+        let first_and_the_rest = ["Update the readme", "Commit the remaining changes"];
+        let as_many = r#"{"commits":[{"title":"Add more","units":[2]}]}"#;
+        let (plan, heard) = planned_after_asking_again(as_many).await;
+        assert_eq!(plan.titles(), first_and_the_rest);
+        assert_eq!(heard[0], LEFT_OUT_4_OF_5);
+        let kept = |heard: &[String]| {
+            heard
+                .iter()
+                .any(|line| line.ends_with("; keeping the first plan"))
+        };
+        assert!(!kept(&heard), "{heard:?}");
+
+        let (plan, heard) = planned_after_asking_again("no plan here").await;
+        assert_eq!(plan.titles(), first_and_the_rest);
+        assert_eq!(heard[0], LEFT_OUT_4_OF_5);
+        assert!(kept(&heard), "{heard:?}");
+    }
+
+    const LEFT_OUT_4_OF_5: &str =
+        "note:    The plan left out 4 of 5 parts; asking the model to place them.";
+
+    /// The plan the splitter of [`staged_two_more_parts`] settles on when the model first plans
+    /// only the readme, and then answers `second` when asked to place the rest; and what the
+    /// person heard.
+    async fn planned_after_asking_again(second: &str) -> (Plan, Vec<String>) {
+        let first = r#"{"commits":[{"title":"Update the readme","units":[1]}]}"#;
+        let replies = [first, second];
+        let server = FakeServer::replying_in_turn(&replies);
+        let (plan, person) =
+            heard_by_a_splitter(staged_two_more_parts(), &server, &[], async |splitter| {
+                let conversation = [Message::system(prompt::SPLIT_PROMPT)];
+                splitter.ask_for_plan(&conversation).await.unwrap()
+            })
+            .await;
+        (plan, lines_heard(&person.heard()))
+    }
+
+    /// An edit that leaves no commits, and a revision that fails, keep the plan and tell the
+    /// person why; a revised plan takes its place quietly.
+    #[tokio::test]
+    async fn keeps_the_plan_when_a_revision_leaves_no_commits_or_fails() {
+        let server = planning(DOCS_USES_DEFS);
+        let ((plan, empty, failed, revised), person) =
+            heard_by_a_splitter(staged_three_parts(), &server, &[], async |splitter| {
+                let conversation = [Message::system(prompt::SPLIT_PROMPT)];
+                let plan = splitter.new_plan(&conversation).await.unwrap();
+                let other = splitter.edited_plan("commit: All of it\n  1\n  2\n  3\n");
+                let other = other.unwrap().unwrap();
+                let empty = splitter.revised_or_kept(plan.clone(), Ok(None)).unwrap();
+                let failed =
+                    splitter.revised_or_kept(plan.clone(), Err(anyhow::anyhow!("no editor")));
+                let revised = splitter
+                    .revised_or_kept(plan.clone(), Ok(Some(other)))
+                    .unwrap();
+                (plan, empty, failed.unwrap(), revised)
+            })
+            .await;
+        assert_eq!(empty, plan);
+        assert_eq!(failed, plan);
+        assert_eq!(revised.titles(), ["All of it"]);
+        let heard = [
+            Heard::Warning("the edited plan has no commits; keeping the previous one".to_owned()),
+            Heard::Error("no editor".to_owned()),
+        ];
+        assert_eq!(person.heard(), heard);
+    }
+
+    #[tokio::test]
+    async fn notes_that_the_commits_werent_built_without_a_check() {
+        let (_dir, repo) = staged_three_parts();
+        let person = ScriptedPerson::away();
+        split_shown_to(&repo, &args(true, None), &planning(DOCS_USES_DEFS), &person)
+            .await
+            .unwrap();
+        let heard = lines_heard(&person.heard());
+        let hint = format!("note: {NOT_BUILT}");
+        assert!(heard.contains(&hint), "{heard:?}");
+    }
+
+    /// The hint split gives when no `--check` command builds the commits.
+    const NOT_BUILT: &str = "   These commits weren't built. `--check <COMMAND>` builds each one \
+                             first, and merges those that fail.";
+
+    #[tokio::test]
+    async fn warns_about_commits_that_cant_be_made_one_at_a_time_before_the_commits_to_make() {
+        let (dir, repo) = isolated_repo();
+        write(dir.path(), "x", "a file that a folder takes the place of\n");
+        run(dir.path(), &["add", "--all"]);
+        run(dir.path(), &["commit", "-q", "-m", "add x"]);
+        fs::remove_file(dir.path().join("x")).unwrap();
+        fs::create_dir(dir.path().join("x")).unwrap();
+        write(dir.path(), "x/inner", "something else entirely\n");
+        run(dir.path(), &["add", "--all"]);
+        let work = changes_to_split(&repo, &args(true, None), &Config::default());
+        let work = work.unwrap().unwrap();
+        let units = split::describe(&work.files, 100_000).unwrap().units;
+        assert_eq!(units.len(), 2, "the removed file and the folder's file");
+        let is_inner = |unit: &Unit| work.files[unit.file].path == "x/inner";
+        let inner = 1 + units.iter().position(is_inner).unwrap();
+        let removed = if inner == 1 { 2 } else { 1 };
+        let plan = format!(
+            r#"{{"commits":[{{"title":"Add the folder","units":[{inner}]}},
+            {{"title":"Remove the file","units":[{removed}]}}]}}"#
+        );
+        let person = ScriptedPerson::away();
+
+        split_shown_to(&repo, &args(true, None), &planning(&plan), &person)
+            .await
+            .unwrap();
+
+        let heard = lines_heard(&person.heard());
+        let merged = "warning: \"Add the folder\" and \"Remove the file\" became one commit: \
+                      they can't be made one at a time";
+        let at = heard.iter().position(|line| line == merged);
+        let at = at.unwrap_or_else(|| panic!("no merge warning in {heard:?}"));
+        assert_eq!(heard[at + 1], "shown: Commits to make");
+    }
+
+    #[tokio::test]
+    async fn warns_about_the_commits_a_check_merged_before_showing_the_commits_to_make() {
+        let (_dir, repo) = staged_three_parts();
+        let server = planning(DOCS_USES_DEFS);
+        let person = ScriptedPerson::away();
+        split_shown_to(&repo, &args(true, Some(NEEDS_DEFS)), &server, &person)
+            .await
+            .unwrap();
+        let heard = lines_heard(&person.heard());
+        let merged = "warning: \"Add uses\" and \"Add defs\" became one commit: the earlier ones \
+                      don't pass on their own";
+        let at = heard.iter().position(|line| line == merged);
+        let at = at.unwrap_or_else(|| panic!("no merge warning in {heard:?}"));
+        assert!(at > 0, "the merge warning comes first in {heard:?}");
+        assert!(
+            heard[at - 1].starts_with("warning: \"Add uses\" fails `"),
+            "{heard:?}"
+        );
+        assert_eq!(heard[at + 1], "shown: Commits to make");
+        let hint = heard.iter().any(|line| line.contains(NOT_BUILT));
+        assert!(!hint, "a hint about --check while it runs: {heard:?}");
+    }
+
+    #[tokio::test]
+    async fn warns_about_an_edited_plan_and_keeps_none_without_commits() {
+        let server = planning(DOCS_USES_DEFS);
+        let (edited, person) =
+            heard_by_a_splitter(staged_three_parts(), &server, &[], async |splitter| {
+                let edited = splitter.edited_plan("commit: All of it\n  1\n  2\n  3\n  7\n");
+                let empty = splitter.edited_plan("# nothing left\n");
+                (edited.unwrap(), empty.unwrap())
+            })
+            .await;
+        assert_eq!(edited.0.unwrap().titles(), ["All of it"]);
+        assert_eq!(edited.1, None);
+        let warned = "the plan named changes that don't exist: 7".to_owned();
+        assert_eq!(person.heard(), [Heard::Warning(warned)]);
     }
 
     /// What the user decides about a commit when they type `lines` at the review of its
@@ -1119,9 +1424,18 @@ mod tests {
     }
 
     async fn split(repo: &Repo, args: &SplitArgs, server: &FakeServer<'_>) -> Result<()> {
+        split_shown_to(repo, args, server, &ScriptedPerson::away()).await
+    }
+
+    /// Splits as [`split`] does, for `person`, who sees what the split shows.
+    async fn split_shown_to(
+        repo: &Repo,
+        args: &SplitArgs,
+        server: &FakeServer<'_>,
+        person: &ScriptedPerson,
+    ) -> Result<()> {
         let config = Config::default();
         let work = changes_to_split(repo, args, &config)?.expect("changes to split");
-        let person = ScriptedPerson::away();
         split_changes(
             repo,
             args,
@@ -1129,7 +1443,7 @@ mod tests {
             &work,
             server,
             &configured(100_000),
-            &person,
+            person,
         )
         .await
     }
@@ -1150,6 +1464,31 @@ mod tests {
         run(dir.path(), &["add", "--all"]);
         (dir, repo)
     }
+
+    /// Five parts, in five files: [`staged_three_parts`] and two more new files.
+    fn staged_two_more_parts() -> (TempDir, Repo) {
+        let (dir, repo) = staged_three_parts();
+        write(dir.path(), "more.txt", "m\n");
+        write(dir.path(), "notes.txt", "n\n");
+        run(dir.path(), &["add", "--all"]);
+        (dir, repo)
+    }
+
+    /// Stages new files a.rs and b.rs, each of which uses the other.
+    fn staged_files_that_need_each_other() -> (TempDir, Repo) {
+        let (dir, repo) = isolated_repo();
+        write(dir.path(), "README.md", "old\n");
+        run(dir.path(), &["add", "--all"]);
+        run(dir.path(), &["commit", "-q", "-m", "add the readme"]);
+        write(dir.path(), "a.rs", "use crate::b;\n");
+        write(dir.path(), "b.rs", "use crate::a;\n");
+        run(dir.path(), &["add", "--all"]);
+        (dir, repo)
+    }
+
+    /// A plan for [`staged_files_that_need_each_other`], with a commit for each file.
+    const A_THEN_B: &str =
+        r#"{"commits":[{"title":"Add a","units":[1]},{"title":"Add b","units":[2]}]}"#;
 
     /// A plan for [`staged_three_parts`], whose units are README.md, defs.txt and
     /// uses.txt, in that order: the docs first, then uses.txt before defs.txt.
@@ -1294,6 +1633,53 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// With the output gone when `split -c` shows the plan, it commits nothing and leaves the
+    /// changes staged.
+    #[tokio::test]
+    async fn commits_nothing_when_the_output_is_gone_at_the_plan() {
+        let (dir, repo) = staged_three_parts();
+        let path = dir.path();
+        let before = run(path, &["rev-parse", "HEAD"]);
+        let staged = run(path, &["diff", "--cached", "--name-only"]);
+        let server = ScriptedModel::new(DOCS_USES_DEFS, "feat: change something").server();
+        let person = ScriptedPerson::away().closed_after_showing(0);
+
+        let error = split_shown_to(&repo, &args(true, None), &server, &person)
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<ui::OutputClosed>(), "{error:#}");
+        assert_eq!(run(path, &["rev-parse", "HEAD"]), before);
+        assert_eq!(run(path, &["diff", "--cached", "--name-only"]), staged);
+        assert_eq!(server.received.borrow().len(), 1, "asked only for the plan");
+    }
+
+    /// With the output gone when `split -c` shows the second message, it keeps the first commit
+    /// and leaves the rest of the changes staged.
+    #[tokio::test]
+    async fn keeps_the_first_commit_when_the_output_is_gone_at_the_second_message() {
+        let (dir, repo) = staged_three_parts();
+        let path = dir.path();
+        let before = run(path, &["rev-parse", "HEAD"]);
+        let server = ScriptedModel::new(DOCS_USES_DEFS, "feat: change something").server();
+        let person = ScriptedPerson::away().closed_after_showing(2);
+
+        let error = split_shown_to(&repo, &args(true, None), &server, &person)
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<ui::OutputClosed>(), "{error:#}");
+        assert_eq!(run(path, &["rev-parse", "HEAD~1"]), before);
+        let mut files = files_of_commit(path, "HEAD");
+        assert_eq!(files.len(), 1, "{files:?}");
+        let staged = run(path, &["diff", "--cached", "--name-only"]);
+        files.extend(staged.lines().map(str::to_owned));
+        files.sort();
+        assert_eq!(files, ["README.md", "defs.txt", "uses.txt"]);
+        let headings = [PLAN_REVIEW.heading, SPLIT_COMMIT_REVIEW.heading];
+        assert_eq!(person.headings(), headings);
     }
 
     #[tokio::test]

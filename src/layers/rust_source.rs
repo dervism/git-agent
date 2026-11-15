@@ -1,7 +1,8 @@
 //! Reads Rust source well enough to tell which module uses which. It takes the comments out,
 //! empties the strings, finds the `crate::` paths, and leaves out what's marked
-//! `#[cfg(test)]`. What it can't follow, it refuses or reports, so that a check never passes
-//! because it missed something.
+//! `#[cfg(test)]`. What it can't follow, it refuses or reports. It reads paths as rustfmt writes
+//! them, which `cargo fmt --check` keeps, but rustfmt leaves some code as written: the body of a
+//! macro it can't parse, and a statement too long for a line.
 
 use std::collections::BTreeSet;
 
@@ -376,17 +377,29 @@ pub fn super_run(code: &str) -> usize {
 pub struct Attribute<'a> {
     pub inner: bool,
     pub text: &'a str,
+    /// Where the attribute starts in the code: at its `#`.
+    pub start: usize,
+    /// Where the attribute ends in the code: just after its `]`.
+    pub end: usize,
 }
 
 /// Every attribute in `code`, `#[…]` and `#![…]`.
 pub fn attributes(code: &str) -> Vec<Attribute<'_>> {
     code.match_indices('#')
         .filter_map(|(index, _)| {
-            let inner = code[index + 1..].starts_with('!');
-            let open = index + 1 + usize::from(inner);
-            code[open..].starts_with('[').then(|| Attribute {
-                inner,
-                text: &code[open + 1..closing(code, open, '[', ']') - 1],
+            let after_hash = code[index + 1..].trim_start();
+            let bang = after_hash.strip_prefix('!');
+            let inner = bang.is_some();
+            let bracket = bang.map_or(after_hash, str::trim_start);
+            let open = code.len() - bracket.len();
+            bracket.starts_with('[').then(|| {
+                let end = closing(code, open, '[', ']');
+                Attribute {
+                    inner,
+                    text: &code[open + 1..end - 1],
+                    start: index,
+                    end,
+                }
             })
         })
         .collect()
@@ -403,11 +416,20 @@ pub fn lint_names(attribute: &str, level: &str) -> Vec<String> {
             let open = index + level.len();
             attribute[open + 1..closing(attribute, open, '(', ')') - 1]
                 .split(',')
-                .map(|name| name.trim().to_owned())
+                .map(as_the_compiler_reads)
                 .collect::<Vec<_>>()
         })
         .filter(|name| !name.is_empty())
         .collect()
+}
+
+/// A lint's name as the compiler reads it: `clippy :: r#all` is `clippy::all`.
+fn as_the_compiler_reads(name: &str) -> String {
+    let segments: Vec<&str> = name
+        .split("::")
+        .map(|segment| segment.trim().trim_start_matches("r#"))
+        .collect();
+    segments.join("::")
 }
 
 #[cfg(test)]
@@ -553,5 +575,65 @@ mod tests {
         assert!(names("warn").is_empty());
         let inner: Vec<bool> = found.iter().map(|attribute| attribute.inner).collect();
         assert_eq!(inner, [true, false, false]);
+    }
+
+    /// A lint's name counts as the compiler reads it, whatever the spaces or raw `r#` parts.
+    #[test]
+    fn reads_lint_names_as_the_compiler_does() {
+        let attribute = "allow(clippy:: disallowed_methods, clippy::r#print_stdout, r#warnings)";
+        let names = lint_names(attribute, "allow");
+        assert_eq!(
+            names,
+            [
+                "clippy::disallowed_methods",
+                "clippy::print_stdout",
+                "warnings"
+            ]
+        );
+    }
+
+    /// Each attribute starts at its `#` and ends just after its `]`.
+    #[test]
+    fn finds_where_each_attribute_starts_and_ends() {
+        let code = "#![allow(clippy::disallowed_methods)]\n#[allow(clippy::print_stdout, clippy::all)]\n\
+                    #[cfg_attr(test, expect(dead_code))]\nfn f() { ui::warn(x) }\n";
+        let found = attributes(code);
+        let starts: Vec<&str> = found
+            .iter()
+            .map(|attribute| &code[attribute.start..])
+            .collect();
+        let after: Vec<&str> = found
+            .iter()
+            .map(|attribute| &code[attribute.end..])
+            .collect();
+        let starting = [
+            "#![allow(clippy::disallowed",
+            "#[allow(clippy::print_stdout",
+            "#[cfg_attr(test",
+        ];
+        let following = [
+            "\n#[allow(clippy::print_stdout",
+            "\n#[cfg_attr(",
+            "\nfn f()",
+        ];
+        for ((start, starting), (after, following)) in
+            starts.iter().zip(starting).zip(after.iter().zip(following))
+        {
+            assert!(start.starts_with(starting), "{start:?}");
+            assert!(after.starts_with(following), "{after:?}");
+        }
+        assert_eq!(found.len(), 3);
+    }
+
+    /// rustc takes spaces and line breaks between `#`, `!` and `[`, so the reader does too.
+    #[test]
+    fn finds_attributes_written_with_spaces() {
+        let code = "# [path = \"\"]\nmod a;\n# ! [allow(x)]\n#\n[cfg(test)]\nmod b;\nr#type";
+        let found = attributes(code);
+        let texts: Vec<&str> = found.iter().map(|attribute| attribute.text).collect();
+        assert_eq!(texts, ["path = \"\"", "allow(x)", "cfg(test)"]);
+        let inner: Vec<bool> = found.iter().map(|attribute| attribute.inner).collect();
+        assert_eq!(inner, [false, true, false]);
+        assert!(code[found[2].end..].starts_with("\nmod b;"));
     }
 }

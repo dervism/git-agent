@@ -422,7 +422,7 @@ fn status_after_printing(error: &clap::Error, printed: std::io::Result<()>) -> i
 }
 
 /// Parses `args`, and refuses the default command's options when they come with a subcommand.
-pub fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
+fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -565,6 +565,22 @@ fn quoted_list(items: &[String]) -> String {
     match quoted.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => quoted.concat(),
+    }
+}
+
+/// What the tests of other modules share.
+#[cfg(test)]
+pub mod test_support {
+    use super::{Cli, try_parse_from};
+    use std::ffi::OsString;
+
+    /// `args`, parsed as [`super::parse`] parses the command line. Panics when they're wrong.
+    pub fn parsed<I, T>(args: I) -> Cli
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        try_parse_from(args).unwrap()
     }
 }
 

@@ -534,26 +534,28 @@ pub fn may_send_transformed(person: Option<&dyn Person>, path: &str, filter: &st
         );
     };
     let question = transformed_question(path, filter);
-    loop {
-        let Some(answer) = person.typed_at(&question)? else {
-            return Ok(false);
-        };
-        match answer.trim().to_lowercase().as_str() {
-            "" | "n" | "no" => return Ok(false),
-            "y" | "yes" => return Ok(true),
-            _ => ui::info("Please answer y or n."),
-        }
+    let send = person.ask_until(&question, yes_or_no, "Please answer y or n.")?;
+    Ok(send.unwrap_or(false))
+}
+
+/// Whether the person said yes: an empty answer means no, and `None` is an answer that says
+/// neither.
+fn yes_or_no(answer: &str) -> Option<bool> {
+    match answer.trim().to_lowercase().as_str() {
+        "" | "n" | "no" => Some(false),
+        "y" | "yes" => Some(true),
+        _ => None,
     }
 }
 
 /// The question about sending the lines of `path`, which git stores through `filter`.
-fn transformed_question(path: &str, filter: &str) -> String {
-    format!(
-        "{} is stored transformed in the repository (filter {}); send its lines to the model? {}",
+fn transformed_question(path: &str, filter: &str) -> ui::Styled {
+    let question = format!(
+        "{} is stored transformed in the repository (filter {}); send its lines to the model?",
         one_line(path),
         one_line(filter),
-        ui::dim("[y/N] ›")
-    )
+    );
+    ui::question(question, "[y/N] ›")
 }
 
 #[cfg(test)]
@@ -821,7 +823,7 @@ mod tests {
 
     #[test]
     fn asks_before_sending_a_file_git_stores_transformed_with_no_by_default() {
-        use crate::review::test_support::ScriptedPerson;
+        use crate::review::test_support::{Heard, ScriptedPerson};
         let answer = |lines: &[&str]| {
             let person = ScriptedPerson::typing(lines);
             may_send_transformed(Some(&person), "secrets.env", "git-crypt").unwrap()
@@ -832,6 +834,10 @@ mod tests {
         assert!(!answer(&[]));
         assert!(answer(&["y"]));
         assert!(answer(&["maybe", " YES "]));
+        let person = ScriptedPerson::typing(&["maybe", "sure", "y"]);
+        assert!(may_send_transformed(Some(&person), "secrets.env", "git-crypt").unwrap());
+        let again = Heard::Note("Please answer y or n.".to_owned());
+        assert_eq!(person.heard(), [again.clone(), again]);
 
         let error = may_send_transformed(None, "secrets.env", "git-crypt").unwrap_err();
         let message = error.to_string();
@@ -896,7 +902,7 @@ mod tests {
 
     #[test]
     fn names_the_file_and_its_filter_on_one_line_in_the_question() {
-        let question = transformed_question("odd\nname.env", "crypt\u{1b}[31m");
+        let question = transformed_question("odd\nname.env", "crypt\u{1b}[31m").text();
         assert!(!question.contains("odd\nname"), "{question}");
         assert!(!question.contains("\u{1b}[31m"), "{question}");
         assert!(

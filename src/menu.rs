@@ -12,22 +12,17 @@ use crate::config::{
     Overrides,
 };
 use crate::providers::{self, PROVIDERS};
-use crate::safe_text::one_line;
+use crate::safe_text::{Label, label};
 use crate::server::{ModelInfo, ModelServer, Server};
 use crate::temp::PrivateDir;
+use crate::ui::ask::{self, accept};
 use crate::ui::{self, thousands};
 use crate::{api_keys, git};
 use answer::{Answer, ModelChoice, ProviderChoice};
 use anyhow::{Context, Result, bail};
-use inquire::validator::Validation;
-use inquire::{
-    Confirm, CustomType, CustomUserError, InquireError, Password, PasswordDisplayMode, Select, Text,
-};
-use std::fmt;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::process;
 
 /// Width of the setting names in the menu.
 const NAME_WIDTH: usize = 16;
@@ -115,28 +110,26 @@ pub async fn run(overrides: &Overrides) -> Result<()> {
     };
     menu.check_key();
 
-    ui::info(format!(
-        "{} {}",
-        ui::bold("git-agent settings"),
-        ui::dim(&format!("· {}", menu.path.display()))
-    ));
+    ui::info(
+        ui::bold("git-agent settings")
+            .then(" ")
+            .then(ui::dim(format!("· {}", menu.path.display()))),
+    );
     warn_about_overrides(overrides);
     let mut cursor = 0;
     loop {
         let config = menu.config();
-        let labels: Vec<String> = ITEMS
+        let labels: Vec<Label> = ITEMS
             .iter()
             .map(|&item| menu.label(item, &config))
             .collect();
-        let prompt = Select::new("Setting:", labels)
-            .with_starting_cursor(cursor)
-            .with_page_size(ITEMS.len())
-            .with_help_message("↑↓ to move, enter to change, esc to quit");
-        let Some(choice) = answer(prompt.raw_prompt_skippable())? else {
+        let help = label("↑↓ to move, enter to change, esc to quit");
+        let picked = ask::select(&label("Setting:"), labels, cursor, ITEMS.len(), Some(&help))?;
+        let Some(index) = picked else {
             break;
         };
-        cursor = choice.index;
-        let item = ITEMS[choice.index];
+        cursor = index;
+        let item = ITEMS[index];
         if item == Item::Done {
             break;
         }
@@ -153,51 +146,30 @@ pub async fn run(overrides: &Overrides) -> Result<()> {
     Ok(())
 }
 
-/// The answer to a prompt, or `None` if the user pressed Esc. Ctrl-C quits at
-/// once, which loses nothing because every change is saved as it is made.
-fn answer<T>(result: Result<Option<T>, InquireError>) -> Result<Option<T>> {
-    match result {
-        Err(InquireError::OperationInterrupted) => process::exit(130),
-        result => Ok(result?),
-    }
-}
-
 /// Asks the user to pick one of `options`, starting at `start`. Returns the
 /// index of the one they picked, or `None` if they went back.
 fn pick(message: &str, options: &[&str], start: usize) -> Result<Option<usize>> {
-    let prompt = Select::new(message, options.to_vec()).with_starting_cursor(start);
-    Ok(answer(prompt.raw_prompt_skippable())?.map(|choice| choice.index))
-}
-
-/// A prompt validator that accepts the values for which `valid` holds and
-/// shows `error` for the others.
-fn accept<T: ?Sized>(
-    valid: fn(&T) -> bool,
-    error: impl Into<String>,
-) -> impl Fn(&T) -> Result<Validation, CustomUserError> + Clone {
-    let error = error.into();
-    move |value| {
-        Ok(if valid(value) {
-            Validation::Valid
-        } else {
-            Validation::Invalid(error.clone().into())
-        })
-    }
+    let labels = options.iter().map(|option| label(option)).collect();
+    ask::select(&label(message), labels, start, options.len(), None)
 }
 
 fn valid_context(tokens: &usize) -> bool {
     *tokens >= MIN_CONTEXT_LENGTH
 }
 
-fn context_error() -> String {
-    format!("Use at least {MIN_CONTEXT_LENGTH} tokens")
+fn context_error() -> Label {
+    label(&format!("Use at least {MIN_CONTEXT_LENGTH} tokens"))
 }
 
 impl Menu<'_> {
-    fn label(&self, item: Item, config: &Config) -> String {
+    fn label(&self, item: Item, config: &Config) -> Label {
         match item {
-            Item::Done => item.name().to_owned(),
-            _ => format!("{:NAME_WIDTH$}{}", item.name(), self.value(item, config)),
+            Item::Done => label(item.name()),
+            _ => label(&format!(
+                "{:NAME_WIDTH$}{}",
+                item.name(),
+                self.value(item, config)
+            )),
         }
     }
 
@@ -300,14 +272,14 @@ impl Menu<'_> {
     async fn choose_provider(&self) -> Result<Option<ProviderChoice>> {
         let mut config = self.config();
         let current = providers::find(&config.base_url);
-        let mut labels: Vec<String> = PROVIDERS
+        let mut labels: Vec<Label> = PROVIDERS
             .iter()
-            .map(|provider| format!("{:14}{}", provider.name, provider.base_url))
+            .map(|provider| label(&format!("{:14}{}", provider.name, provider.base_url)))
             .collect();
-        labels.push(format!(
+        labels.push(label(&format!(
             "{:14}{}",
             "Other", "a server with an OpenAI-compatible API"
-        ));
+        )));
         let start = current
             .and_then(|current| {
                 PROVIDERS
@@ -316,15 +288,13 @@ impl Menu<'_> {
             })
             .unwrap_or(PROVIDERS.len());
         let page_size = labels.len();
-        let prompt = Select::new("Provider:", labels)
-            .with_starting_cursor(start)
-            .with_page_size(page_size)
-            .with_help_message("↑↓ to move, type to filter, enter to choose, esc to go back");
-        let Some(choice) = answer(prompt.raw_prompt_skippable())? else {
+        let help = label("↑↓ to move, type to filter, enter to choose, esc to go back");
+        let picked = ask::select(&label("Provider:"), labels, start, page_size, Some(&help))?;
+        let Some(index) = picked else {
             return Ok(None);
         };
 
-        let provider = PROVIDERS.get(choice.index);
+        let provider = PROVIDERS.get(index);
         let base_url = match provider {
             Some(provider) if !provider.local => Some(provider.base_url.to_owned()),
             // A local server may run on another port or another machine.
@@ -409,8 +379,7 @@ fn stop_sending_temperature(temperature: f32) -> Result<bool> {
         "Many cloud models accept only their default temperature. \
          Stop sending temperature {temperature}?"
     );
-    let prompt = Confirm::new(&question).with_default(true);
-    Ok(answer(prompt.prompt_skippable())?.unwrap_or(false))
+    Ok(ask::confirm(&label(&question), true)?.unwrap_or(false))
 }
 
 /// The key from `--api-key` or `GIT_AGENT_API_KEY`, which wins over the keychain.
@@ -443,8 +412,7 @@ fn warn_about_overrides(overrides: &Overrides) {
 }
 
 fn provider_label(base_url: &str) -> String {
-    let base_url = one_line(base_url);
-    match providers::find(&base_url) {
+    match providers::find(base_url) {
         Some(provider) => format!("{} · {base_url}", provider.name),
         None => format!("other · {base_url}"),
     }
@@ -461,7 +429,7 @@ fn noted_default(label: String, unset: bool) -> String {
 
 fn model_label(config: &Config) -> String {
     match (&config.model, providers::is_local(&config.base_url)) {
-        (Some(model), _) => one_line(model),
+        (Some(model), _) => model.clone(),
         (None, true) => "automatic: the model loaded on the server".to_owned(),
         (None, false) => "not set".to_owned(),
     }
@@ -544,14 +512,11 @@ fn default_exclude() -> Vec<String> {
 }
 
 fn ask_url(message: &str, initial: &str) -> Result<Option<String>> {
-    let initial = one_line(initial);
-    let prompt = Text::new(message)
-        .with_initial_value(&initial)
-        .with_validator(accept::<str>(
-            |url| url.trim().starts_with("http://") || url.trim().starts_with("https://"),
-            "Start the address with http:// or https://",
-        ));
-    let url = answer(prompt.prompt_skippable())?;
+    let validator = accept::<str>(
+        |url| url.trim().starts_with("http://") || url.trim().starts_with("https://"),
+        label("Start the address with http:// or https://"),
+    );
+    let url = ask::text(&label(message), Some(&label(initial)), validator)?;
     Ok(url.map(|url| url.trim().trim_end_matches('/').to_owned()))
 }
 
@@ -567,12 +532,9 @@ fn ask_and_save_api_key(base_url: &str) -> Result<Option<String>> {
         ));
         return Ok(None);
     }
-    let message = format!("API key for {}:", one_line(&name));
-    let prompt = Password::new(&message)
-        .without_confirmation()
-        .with_display_mode(PasswordDisplayMode::Masked)
-        .with_help_message("saved in the macOS keychain, never in the config file; esc to skip");
-    let Some(key) = answer(prompt.prompt_skippable())? else {
+    let message = label(&format!("API key for {name}:"));
+    let help = label("saved in the macOS keychain, never in the config file; esc to skip");
+    let Some(key) = ask::password(&message, &help)? else {
         return Ok(None);
     };
     let key = key.trim();
@@ -590,12 +552,11 @@ enum ModelOption {
     Typed,
 }
 
-impl fmt::Display for ModelOption {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ModelOption {
+    /// The option as the menu shows it.
+    fn label(&self) -> Label {
         match self {
-            ModelOption::Automatic => {
-                f.write_str("Automatic: whichever model is loaded on the server")
-            }
+            ModelOption::Automatic => label("Automatic: whichever model is loaded on the server"),
             ModelOption::Listed(model) => {
                 let mut details = Vec::new();
                 if model.loaded == Some(true) {
@@ -604,14 +565,13 @@ impl fmt::Display for ModelOption {
                 if let Some(tokens) = model.context_length {
                     details.push(format!("{} tokens", thousands(tokens)));
                 }
-                let id = one_line(&model.id);
                 if details.is_empty() {
-                    f.write_str(&id)
+                    label(&model.id)
                 } else {
-                    write!(f, "{id}  ({})", details.join(", "))
+                    label(&format!("{}  ({})", model.id, details.join(", ")))
                 }
             }
-            ModelOption::Typed => f.write_str("Type a model ID…"),
+            ModelOption::Typed => label("Type a model ID…"),
         }
     }
 }
@@ -655,11 +615,16 @@ async fn choose_model(
         .map_or(0, |index| index + options.len());
     options.extend(models.into_iter().map(ModelOption::Listed));
     options.push(ModelOption::Typed);
-    let prompt = Select::new("Model:", options)
-        .with_starting_cursor(start)
-        .with_page_size(MODEL_PAGE_SIZE)
-        .with_help_message("↑↓ to move, type to filter, enter to choose, esc to go back");
-    let Some(choice) = answer(prompt.prompt_skippable())? else {
+    let labels = options.iter().map(ModelOption::label).collect();
+    let help = label("↑↓ to move, type to filter, enter to choose, esc to go back");
+    let picked = ask::select(
+        &label("Model:"),
+        labels,
+        start,
+        MODEL_PAGE_SIZE,
+        Some(&help),
+    )?;
+    let Some(choice) = picked.and_then(|index| options.into_iter().nth(index)) else {
         return Ok(None);
     };
     match choice {
@@ -684,11 +649,8 @@ async fn choose_model(
 }
 
 fn type_model(local: bool) -> Result<Option<ModelChoice>> {
-    let prompt = Text::new("Model ID:").with_validator(accept::<str>(
-        |id| !id.trim().is_empty(),
-        "Type the model's ID",
-    ));
-    let Some(model) = answer(prompt.prompt_skippable())? else {
+    let validator = accept::<str>(|id| !id.trim().is_empty(), label("Type the model's ID"));
+    let Some(model) = ask::text(&label("Model ID:"), None, validator)? else {
         return Ok(None);
     };
     let model = model.trim().to_owned();
@@ -705,16 +667,14 @@ fn type_model(local: bool) -> Result<Option<ModelChoice>> {
 
 /// Asks for the context window of a model whose server doesn't report it.
 fn ask_context_length(model: &str) -> Result<Option<usize>> {
-    let message = format!("Context window of {}, in tokens:", one_line(model));
-    let help = format!(
+    let message = label(&format!("Context window of {model}, in tokens:"));
+    let help = label(&format!(
         "see the provider's model page; esc to skip, and git-agent assumes {} tokens",
         thousands(config::FALLBACK_CONTEXT_LENGTH)
-    );
-    let prompt = CustomType::<usize>::new(&message)
-        .with_help_message(&help)
-        .with_error_message("Type a whole number of tokens, e.g. 128000")
-        .with_validator(accept(valid_context, context_error()));
-    answer(prompt.prompt_skippable())
+    ));
+    let error = label("Type a whole number of tokens, e.g. 128000");
+    let validator = accept(valid_context, context_error());
+    ask::number(&message, None, Some(&help), &error, validator)
 }
 
 /// Asks whether to leave a setting unset, which gives it its default or an automatic value,
@@ -757,13 +717,10 @@ fn context_length_setting(current: Option<usize>) -> Result<Option<Option<usize>
         thousands(config::FALLBACK_CONTEXT_LENGTH)
     );
     default_or("Context length:", &automatic, current, |current| {
-        let mut prompt = CustomType::<usize>::new("Context window, in tokens:")
-            .with_error_message("Type a whole number of tokens, e.g. 32768")
-            .with_validator(accept(valid_context, context_error()));
-        if let Some(current) = current {
-            prompt = prompt.with_default(current);
-        }
-        answer(prompt.prompt_skippable())
+        let message = label("Context window, in tokens:");
+        let error = label("Type a whole number of tokens, e.g. 32768");
+        let validator = accept(valid_context, context_error());
+        ask::number(&message, current, None, &error, validator)
     })
 }
 
@@ -772,15 +729,17 @@ fn temperature_setting(current: Option<f32>) -> Result<Option<Option<f32>>> {
         "Automatic: {LOCAL_TEMPERATURE} on local servers, the provider's default in the cloud"
     );
     default_or("Temperature:", &automatic, current, |current| {
-        let prompt = CustomType::<f32>::new("Temperature, from 0.0 to 2.0:")
-            .with_default(current.unwrap_or(LOCAL_TEMPERATURE))
-            .with_help_message("lower values give more predictable messages")
-            .with_error_message("Type a number such as 0.4")
-            .with_validator(accept(
-                |temperature| (0.0..=2.0).contains(temperature),
-                "Use a value from 0.0 to 2.0",
-            ));
-        answer(prompt.prompt_skippable())
+        let validator = accept(
+            |temperature: &f32| (0.0..=2.0).contains(temperature),
+            label("Use a value from 0.0 to 2.0"),
+        );
+        ask::number(
+            &label("Temperature, from 0.0 to 2.0:"),
+            Some(current.unwrap_or(LOCAL_TEMPERATURE)),
+            Some(&label("lower values give more predictable messages")),
+            &label("Type a number such as 0.4"),
+            validator,
+        )
     })
 }
 
@@ -788,25 +747,34 @@ fn output_limit_setting(current: Option<usize>) -> Result<Option<Option<usize>>>
     let default = thousands(DEFAULT_MAX_OUTPUT_TOKENS);
     let automatic = format!("Default ({default} tokens)");
     default_or("Output limit:", &automatic, current, |current| {
-        let error = format!("Use at least {MIN_OUTPUT_TOKENS} tokens");
-        let help = "much higher values can take longer than the timeout";
-        let prompt = CustomType::<usize>::new("Most tokens per reply, thinking included:")
-            .with_default(current.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS))
-            .with_help_message(help)
-            .with_error_message("Type a whole number of tokens, e.g. 16000")
-            .with_validator(accept(|tokens| *tokens >= MIN_OUTPUT_TOKENS, error));
-        answer(prompt.prompt_skippable())
+        let too_few = label(&format!("Use at least {MIN_OUTPUT_TOKENS} tokens"));
+        let validator = accept(|tokens: &usize| *tokens >= MIN_OUTPUT_TOKENS, too_few);
+        ask::number(
+            &label("Most tokens per reply, thinking included:"),
+            Some(current.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)),
+            Some(&label(
+                "much higher values can take longer than the timeout",
+            )),
+            &label("Type a whole number of tokens, e.g. 16000"),
+            validator,
+        )
     })
 }
 
 fn timeout_setting(current: Option<u64>) -> Result<Option<Option<u64>>> {
     let automatic = format!("Default ({DEFAULT_TIMEOUT_SECS} seconds)");
     default_or("Timeout:", &automatic, current, |current| {
-        let prompt = CustomType::<u64>::new("Seconds to wait for the model:")
-            .with_default(current.unwrap_or(DEFAULT_TIMEOUT_SECS))
-            .with_error_message("Type a whole number of seconds")
-            .with_validator(accept(|seconds| *seconds > 0, "Wait at least 1 second"));
-        answer(prompt.prompt_skippable())
+        let validator = accept(
+            |seconds: &u64| *seconds > 0,
+            label("Wait at least 1 second"),
+        );
+        ask::number(
+            &label("Seconds to wait for the model:"),
+            Some(current.unwrap_or(DEFAULT_TIMEOUT_SECS)),
+            None,
+            &label("Type a whole number of seconds"),
+            validator,
+        )
     })
 }
 
@@ -1085,7 +1053,7 @@ mod tests {
         let config = menu.config();
         ITEMS
             .iter()
-            .map(|&item| menu.label(item, &config))
+            .map(|&item| menu.label(item, &config).to_string())
             .collect()
     }
 
@@ -1133,17 +1101,25 @@ mod tests {
     }
 
     #[test]
-    fn a_label_built_from_the_file_holds_no_escape_sequence() {
+    fn a_label_built_from_the_file_holds_no_escape_sequence_or_line_break() {
         let file = ConfigFile {
-            model: Some("evil\u{1b}[2Jmodel".into()),
-            base_url: Some("http://host\u{1b}]0;title\u{7}/v1".into()),
+            model: Some("evil\u{1b}[2Jmodel\nsecond line".into()),
+            base_url: Some("http://host\u{1b}]0;title\u{7}/v1\r".into()),
             ..ConfigFile::default()
         };
-        for label in labels_of(file) {
-            assert!(!label.contains('\u{1b}'), "{label:?}");
-            assert!(!label.contains('\u{7}'), "{label:?}");
+        let labels = labels_of(file);
+        for label in &labels {
+            for unsafe_character in ['\u{1b}', '\u{7}', '\n', '\r'] {
+                assert!(!label.contains(unsafe_character), "{label:?}");
+            }
         }
-        assert!(!provider_label("http://a\u{1b}[31m/v1").contains('\u{1b}'));
+        let shown =
+            |item: Item| labels[ITEMS.iter().position(|&each| each == item).unwrap()].clone();
+        assert!(shown(Item::Model).contains("\\033[2Jmodel"), "{labels:?}");
+        assert!(
+            shown(Item::Provider).contains("\\033]0;title"),
+            "{labels:?}"
+        );
     }
 
     #[test]
@@ -1170,7 +1146,7 @@ mod tests {
             context_length: Some(131072),
         };
         assert_eq!(
-            ModelOption::Listed(model).to_string(),
+            ModelOption::Listed(model).label().to_string(),
             "gemma  (loaded, 131,072 tokens)"
         );
     }

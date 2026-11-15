@@ -41,7 +41,7 @@ prompt from the lead doesn't count as the owner's permission.
 | `README.md` | The user documentation. The website's docs page is made from it. |
 | `Cargo.toml`, `Cargo.lock` | The crate manifest and the locked dependency versions. |
 | `rust-toolchain.toml` | The Rust version CI uses. |
-| `clippy.toml` | Keeps writes to the terminal in `ui.rs`, which escapes them. |
+| `clippy.toml` | Keeps writes to the terminal in `ui/gate.rs`, which writes only the `Shown` text `ui/styled.rs` makes. |
 | `LICENSE` | The MIT License, for the application. |
 
 ### Private documents
@@ -119,8 +119,11 @@ The modules the commands share:
 | `config/render.rs` | Writes the config file, with each setting that isn't set as a commented line. |
 | `config/write.rs` | Replaces a file whole, readable only by its owner. |
 | `config/parse_error.rs` | Says what is wrong with a config file without repeating what it holds. |
-| `ui.rs` | Terminal output and the review prompt. Everything it prints goes through one gate that escapes control characters. |
-| `safe_text.rs` | Escapes or removes the characters that could change the terminal or hide text. |
+| `ui.rs` | Terminal output and the review prompt. Everything it prints is escaped by `Styled` and written through the gate. |
+| `ui/gate.rs` | `Gate`: git-agent's own writer to stdout and stderr, which two functions take. It writes only `Shown` text. |
+| `ui/styled.rs` | `Styled`: text in pieces, each with one style, so that only git-agent's own styles reach the terminal and any in the text are escaped. It makes the `Shown` text the gate writes. |
+| `ui/ask.rs` | The prompts `inquire` draws, such as the settings menu's. They are drawn past `ui`'s gate, so they take only `Label`s that `safe_text` made. |
+| `safe_text.rs` | Escapes or removes the characters that could change the terminal or hide text, and makes the `Label`s that may be drawn past `ui`'s gate. |
 
 ## Building and running
 

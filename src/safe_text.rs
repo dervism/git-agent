@@ -6,6 +6,7 @@
 //! what gets committed. Letters of any script and emoji stay as they are.
 
 use regex_lite::Regex;
+use std::fmt;
 use std::sync::LazyLock;
 
 /// The escape letters git uses, with the bytes they stand for.
@@ -32,6 +33,28 @@ pub struct Cleaned {
 /// names with emoji need it.
 pub fn one_line(text: &str) -> String {
     rendered(text, Form::Name)
+}
+
+/// Text to show where `ui`'s gate doesn't reach, such as the menu `inquire` draws: on one line,
+/// with everything unsafe escaped, as [`one_line`] makes it. Only [`label`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label(String);
+
+impl Label {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Label {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// `text` as a [`Label`]: on one line, with everything unsafe escaped.
+pub fn label(text: &str) -> Label {
+    Label(one_line(text))
 }
 
 /// Prose with everything unsafe escaped, keeping its line breaks and tabs, and the
@@ -150,7 +173,7 @@ fn unfinished_end(bytes: &[u8]) -> usize {
     (1..=bytes.len().min(3))
         .rev()
         .find(|length| {
-            matches!(
+            ::std::matches!(
                 std::str::from_utf8(&bytes[bytes.len() - length..]),
                 Err(error) if error.valid_up_to() == 0 && error.error_len().is_none()
             )
@@ -171,7 +194,7 @@ fn judge(character: char, next: Option<char>, before: Before, form: Form) -> (bo
         joiner
             if prose
                 && is_joiner(joiner)
-                && matches!(before, Before::Visible | Before::Selector) =>
+                && ::std::matches!(before, Before::Visible | Before::Selector) =>
         {
             (true, Before::Joiner)
         }
@@ -182,11 +205,11 @@ fn judge(character: char, next: Option<char>, before: Before, form: Form) -> (bo
 }
 
 fn is_variation_selector(character: char) -> bool {
-    matches!(character, '\u{fe00}'..='\u{fe0f}')
+    ::std::matches!(character, '\u{fe00}'..='\u{fe0f}')
 }
 
 fn is_joiner(character: char) -> bool {
-    matches!(character, '\u{200c}' | '\u{200d}')
+    ::std::matches!(character, '\u{200c}' | '\u{200d}')
 }
 
 /// Control characters, and those that can hide text, reverse it or start a line
@@ -194,7 +217,7 @@ fn is_joiner(character: char) -> bool {
 /// characters of no width, invisible fillers and tags.
 fn is_unsafe_to_show(character: char) -> bool {
     character.is_control()
-        || matches!(
+        || ::std::matches!(
             character,
             '\u{00ad}'
                 | '\u{034f}'
@@ -223,7 +246,7 @@ fn escape(character: char, out: &mut String) {
                 out.push('\\');
                 out.push(char::from(*code));
             }
-            None => out.push_str(&format!("\\{byte:03o}")),
+            None => out.push_str(&::std::format!("\\{byte:03o}")),
         }
     }
 }
@@ -245,6 +268,20 @@ pub fn normalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A label is its text on one line, with what could change the terminal escaped, and
+    /// git-agent's own words as they are.
+    #[test]
+    fn makes_a_label_one_line_and_safe() {
+        assert_eq!(label("Setting:").as_str(), "Setting:");
+        assert_eq!(
+            label("API key for ollama:").to_string(),
+            "API key for ollama:"
+        );
+        let shown = label("a\nb\u{1b}[31mc");
+        assert_eq!(shown.as_str(), one_line("a\nb\u{1b}[31mc"));
+        assert!(!shown.as_str().contains(['\n', '\u{1b}']), "{shown}");
+    }
 
     /// Characters and sequences that change a terminal or hide text.
     const UNSAFE: [(&str, &str); 19] = [

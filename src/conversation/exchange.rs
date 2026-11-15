@@ -130,13 +130,26 @@ pub mod test_support {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    /// What a scripted person was shown or told, in order.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Heard {
+        /// A model's answer, or a review's proposal or plan, under its heading.
+        Shown {
+            heading: String,
+            text: String,
+        },
+        Note(String),
+        Warning(String),
+        Error(String),
+    }
+
     /// A person who types the given lines in turn, trimmed as the terminal trims them, and
-    /// keeps every answer they were shown.
+    /// keeps everything they were shown or told.
     pub struct ScriptedPerson {
         interactive: bool,
         closes_after: Option<usize>,
         lines: RefCell<VecDeque<String>>,
-        pub shown: RefCell<Vec<String>>,
+        heard: RefCell<Vec<Heard>>,
     }
 
     impl ScriptedPerson {
@@ -146,15 +159,15 @@ pub mod test_support {
                 interactive: true,
                 closes_after: None,
                 lines: RefCell::new(lines.iter().map(|&line| line.to_owned()).collect()),
-                shown: RefCell::new(Vec::new()),
+                heard: RefCell::new(Vec::new()),
             }
         }
 
-        /// Whose output closes after `answers` answers were shown to them: the program reading
-        /// it has gone away.
-        pub fn with_the_output_closed_after(self, answers: usize) -> Self {
+        /// Whose output closes after `shown` answers, proposals or plans were shown to them:
+        /// the program reading it has gone away.
+        pub fn closed_after_showing(self, shown: usize) -> Self {
             Self {
-                closes_after: Some(answers),
+                closes_after: Some(shown),
                 ..self
             }
         }
@@ -182,6 +195,50 @@ pub mod test_support {
         pub fn lines_left(&self) -> usize {
             self.lines.borrow().len()
         }
+
+        /// Everything they were shown or told, in order.
+        pub fn heard(&self) -> Vec<Heard> {
+            self.heard.borrow().clone()
+        }
+
+        /// The texts they were shown, in order.
+        pub fn shown(&self) -> Vec<String> {
+            self.heard()
+                .into_iter()
+                .filter_map(|heard| match heard {
+                    Heard::Shown { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The headings of what they were shown, in order.
+        pub fn headings(&self) -> Vec<String> {
+            self.heard()
+                .into_iter()
+                .filter_map(|heard| match heard {
+                    Heard::Shown { heading, .. } => Some(heading),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Shows them `text` under `heading`, unless their output has closed.
+        pub fn show(&self, heading: &str, text: &str) -> Result<()> {
+            if self.closes_after == Some(self.shown().len()) {
+                return Err(OutputClosed.into());
+            }
+            self.hear(Heard::Shown {
+                heading: heading.to_owned(),
+                text: text.to_owned(),
+            });
+            Ok(())
+        }
+
+        /// Keeps `heard` as told to them.
+        pub fn hear(&self, heard: Heard) {
+            self.heard.borrow_mut().push(heard);
+        }
     }
 
     impl Discussant for ScriptedPerson {
@@ -189,12 +246,8 @@ pub mod test_support {
             self.interactive
         }
 
-        fn show_answer(&self, _heading: &str, answer: &str) -> Result<()> {
-            if self.closes_after == Some(self.shown.borrow().len()) {
-                return Err(OutputClosed.into());
-            }
-            self.shown.borrow_mut().push(answer.to_owned());
-            Ok(())
+        fn show_answer(&self, heading: &str, answer: &str) -> Result<()> {
+            self.show(heading, answer)
         }
 
         fn ask_follow_up(&self) -> Result<Option<String>> {
@@ -236,7 +289,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*person.shown.borrow(), ["answer 1", "answer 2", "answer 3"]);
+        assert_eq!(person.shown(), ["answer 1", "answer 2", "answer 3"]);
         assert_eq!(person.lines_left(), 1);
         let last = server.received.borrow()[2].clone();
         let turns: Vec<(Role, &str)> = last
@@ -264,7 +317,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*person.shown.borrow(), ["the answer"]);
+        assert_eq!(person.shown(), ["the answer"]);
         assert_eq!(server.received.borrow().len(), 1);
         assert_eq!(person.lines_left(), 1);
     }
@@ -278,7 +331,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*person.shown.borrow(), ["answer 1", "answer 3"]);
+        assert_eq!(person.shown(), ["answer 1", "answer 3"]);
         let sent = server.received.borrow();
         let last_question = |turn: usize| sent[turn].last().unwrap().content.clone();
         assert_eq!(last_question(1), "lost");
@@ -296,7 +349,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*person.shown.borrow(), ["the answer"]);
+        assert_eq!(person.shown(), ["the answer"]);
         assert_eq!(server.received.borrow().len(), 1);
         assert_eq!(person.lines_left(), 1);
     }
@@ -311,13 +364,13 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.to_string(), "the server went away");
-        assert!(person.shown.borrow().is_empty());
+        assert!(person.shown().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn stops_when_the_first_answer_cant_be_shown_and_asks_nothing() {
         let server = FakeServer::replying("the answer");
-        let person = ScriptedPerson::typing(&["never asked"]).with_the_output_closed_after(0);
+        let person = ScriptedPerson::typing(&["never asked"]).closed_after_showing(0);
 
         let error = discuss(&server, &configured(100_000), "H", vec![], &person)
             .await
@@ -331,15 +384,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stops_when_an_answer_to_a_follow_up_cant_be_shown() {
         let server = FakeServer::answering(numbering(0));
-        let person =
-            ScriptedPerson::typing(&["Why?", "never asked"]).with_the_output_closed_after(1);
+        let person = ScriptedPerson::typing(&["Why?", "never asked"]).closed_after_showing(1);
 
         let error = discuss(&server, &configured(100_000), "H", vec![], &person)
             .await
             .unwrap_err();
 
         assert!(error.is::<OutputClosed>());
-        assert_eq!(*person.shown.borrow(), ["answer 1"]);
+        assert_eq!(person.shown(), ["answer 1"]);
         assert_eq!(person.lines_left(), 1);
         assert_eq!(server.received.borrow().len(), 2);
     }

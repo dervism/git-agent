@@ -425,11 +425,13 @@ pub fn todo(plan: &Plan, commits: &[Commit], messages: &[Option<PathBuf>]) -> St
     out
 }
 
+/// What the tests of tidy share.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub mod test_support {
+    use super::{Commit, CommitId};
 
-    fn commits(subjects: &[&str]) -> Vec<Commit> {
+    /// Commits with these subjects, each changing a file of its own.
+    pub fn commits(subjects: &[&str]) -> Vec<Commit> {
         subjects
             .iter()
             .enumerate()
@@ -444,6 +446,12 @@ mod tests {
             })
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::commits;
+    use super::*;
 
     fn group(commit: usize, reword: bool, folded: &[usize]) -> Group {
         Group {

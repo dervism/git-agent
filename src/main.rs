@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod api_keys;
@@ -42,7 +43,7 @@ use delivery::{NewCommit, commit, push, refuse_unknown_commit_args};
 use git::{Changes, CommitPatch, Repo, Scope, names};
 use github::PullRequest;
 use prompt::Work;
-use review::{Action, Choice, Decline, Person, Review, Revisions, Terminal};
+use review::{Action, Choice, Decline, Person, Review, Revisions, Terminal, Told};
 use secrets::finding::{Finding, Place};
 use secrets::redact;
 use secrets::{
@@ -262,8 +263,9 @@ async fn generate(args: &GenerateArgs, overrides: &Overrides) -> Result<()> {
     if !args.raw {
         refuse_unknown_commit_args(&args.git_args)?;
     }
+    let person: &dyn Person = &Terminal;
     let may_ask = !args.commit && !args.raw && io::stdin().is_terminal();
-    let asking = may_ask.then_some(&Terminal as &dyn Person);
+    let asking = may_ask.then_some(person);
     let Some(ToCommit {
         scope,
         mut changes,
@@ -276,14 +278,16 @@ async fn generate(args: &GenerateArgs, overrides: &Overrides) -> Result<()> {
     let summary = changes.stat.lines().last().unwrap_or_default().trim();
     match scope {
         Scope::Staged => ui::info(format!("🔍 Staged changes: {summary}")),
-        Scope::Tracked => ui::info(format!(
-            "🔍 Nothing staged; using all changes to tracked files: {summary}\n   {}",
-            ui::dim("Committing will include them (git commit --all).")
-        )),
+        Scope::Tracked => ui::info(
+            ui::plain(format!(
+                "🔍 Nothing staged; using all changes to tracked files: {summary}\n   "
+            ))
+            .then(ui::dim("Committing will include them (git commit --all).")),
+        ),
     }
     let untracked = repo.untracked_count()?;
     if untracked > 0 && !args.all {
-        ui::info(ui::dim(&format!(
+        ui::info(ui::dim(format!(
             "   {untracked} untracked path(s) not included; use --all to include them."
         )));
     }
@@ -329,7 +333,7 @@ async fn generate(args: &GenerateArgs, overrides: &Overrides) -> Result<()> {
         ui::plain_out(&message)?;
         return Ok(());
     }
-    review::show_proposal(&COMMIT_REVIEW, &message)?;
+    review::show_proposal(&COMMIT_REVIEW, &message, person)?;
     if args.commit {
         commit(&repo, &new_commit(&message), &found, &mut checks)?;
         if args.push {
@@ -352,7 +356,7 @@ async fn generate(args: &GenerateArgs, overrides: &Overrides) -> Result<()> {
         edit: |message: &str| review::edit_message(&repo, message),
         clean: separated,
     };
-    let reviewed = review::revise(&COMMIT_REVIEW, message, revisions, &Terminal).await?;
+    let reviewed = review::revise(&COMMIT_REVIEW, message, revisions, person).await?;
     let Some((acceptance, message)) = reviewed else {
         ui::info("Nothing committed.");
         return Ok(());
@@ -485,7 +489,8 @@ async fn pull_request(args: &PrArgs, overrides: &Overrides) -> Result<()> {
         ui::plain_out(&text)?;
         return Ok(());
     }
-    review::show_proposal(&PULL_REQUEST_REVIEW, &text)?;
+    let person: &dyn Person = &Terminal;
+    review::show_proposal(&PULL_REQUEST_REVIEW, &text, person)?;
     let (acceptance, text) = if args.create {
         (PullRequestAcceptance::Create, text)
     } else if !io::stdin().is_terminal() {
@@ -502,7 +507,7 @@ async fn pull_request(args: &PrArgs, overrides: &Overrides) -> Result<()> {
             edit: |text: &str| review::edit_pull_request(&repo, text),
             clean: Ok,
         };
-        let reviewed = review::revise(&PULL_REQUEST_REVIEW, text, revisions, &Terminal).await?;
+        let reviewed = review::revise(&PULL_REQUEST_REVIEW, text, revisions, person).await?;
         let Some(reviewed) = reviewed else {
             ui::info("No pull request created.");
             return Ok(());
@@ -591,10 +596,11 @@ async fn new_branch(args: &BranchArgs, overrides: &Overrides) -> Result<()> {
         return Ok(());
     }
 
-    review::show_proposal(&BRANCH_REVIEW, &name)?;
+    let person: &dyn Person = &Terminal;
+    review::show_proposal(&BRANCH_REVIEW, &name, person)?;
     let exists = |name: &str| taken.iter().any(|known| known == name);
     if exists(&name) {
-        ui::warn(format!("a branch named {name} already exists"));
+        person.warn(format!("a branch named {name} already exists"))?;
     }
     if args.create {
         if exists(&name) {
@@ -610,7 +616,8 @@ async fn new_branch(args: &BranchArgs, overrides: &Overrides) -> Result<()> {
         return Ok(());
     } else {
         let edit = |name: &str| {
-            let edited = ui::edit_line("Branch name:", name)?;
+            let edited =
+                ui::ask::edit_line(&safe_text::label("Branch name:"), &safe_text::label(name))?;
             edited.map(|edited| branch_name(&repo, &edited)).transpose()
         };
         name = loop {
@@ -621,7 +628,7 @@ async fn new_branch(args: &BranchArgs, overrides: &Overrides) -> Result<()> {
                 edit: &edit,
                 clean: &clean,
             };
-            let reviewed = review::revise(&BRANCH_REVIEW, name, revisions, &Terminal).await?;
+            let reviewed = review::revise(&BRANCH_REVIEW, name, revisions, person).await?;
             let Some(((), reviewed)) = reviewed else {
                 ui::info("No branch created.");
                 return Ok(());
@@ -629,9 +636,9 @@ async fn new_branch(args: &BranchArgs, overrides: &Overrides) -> Result<()> {
             if !exists(&reviewed) {
                 break reviewed;
             }
-            ui::warn(format!(
+            person.warn(format!(
                 "a branch named {reviewed} already exists; edit the name or ask for another"
-            ));
+            ))?;
             name = reviewed;
         };
     }
@@ -787,7 +794,7 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
     };
     let mut plan = tidier.ask_for_plan(&conversation, true).await?;
     if args.apply || !io::stdin().is_terminal() {
-        ui::show_framed(TIDY_REVIEW.heading, &tidy::show(&plan, &commits))?;
+        tidier.show_plan(&plan)?;
         if !plan.changes_anything() {
             ui::info("✨ The commits look tidy already.");
             return Ok(());
@@ -839,7 +846,7 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
         );
     }
     repo.move_head(&head, &new, "git-agent tidy")?;
-    ui::info(ui::green(&format!(
+    ui::info(ui::green(format!(
         "\n✅ Tidied {} commit(s) into {}:",
         commits.len(),
         plan.groups.len()
@@ -847,20 +854,20 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
     for line in repo.recent_commits(plan.groups.len())?.iter().rev() {
         ui::info(format!("   {line}"));
     }
-    ui::info(ui::dim(&format!("   To undo: git reset --keep {head}")));
+    ui::info(ui::dim(format!("   To undo: git reset --keep {head}")));
     Ok(())
 }
 
 /// What tidying commits needs.
-struct Tidier<'a> {
+struct Tidier<'a, S> {
     repo: &'a Repo,
-    server: &'a Server,
+    server: &'a S,
     model: &'a Model,
     commits: &'a [tidy::Commit],
     person: &'a dyn Person,
 }
 
-impl Tidier<'_> {
+impl<S: ModelServer> Tidier<'_, S> {
     /// Asks the model for a plan, reminding it once of the form if its first
     /// reply can't be read. See [`tidy::parse_plan`] for `autosquash`.
     async fn ask_for_plan(&self, conversation: &[Message], autosquash: bool) -> Result<tidy::Plan> {
@@ -880,9 +887,17 @@ impl Tidier<'_> {
             }
         };
         for note in notes {
-            ui::warn(note);
+            self.person.warn(note)?;
         }
         Ok(plan)
+    }
+
+    /// Shows the person `plan`, under the heading of tidy's review.
+    fn show_plan(&self, plan: &tidy::Plan) -> Result<()> {
+        self.person.tell(Told::Proposal {
+            heading: TIDY_REVIEW.heading,
+            text: &tidy::show(plan, self.commits),
+        })
     }
 
     /// Lets the user review the plan until they accept or quit it. Returns
@@ -893,7 +908,7 @@ impl Tidier<'_> {
         conversation: &[Message],
     ) -> Result<Option<tidy::Plan>> {
         loop {
-            ui::show_framed(TIDY_REVIEW.heading, &tidy::show(&plan, self.commits))?;
+            self.show_plan(&plan)?;
             let revised = match review::ask_action(&TIDY_REVIEW, self.person)? {
                 Action::Accept(()) => return Ok(Some(plan)),
                 Action::Quit => return Ok(None),
@@ -912,7 +927,7 @@ impl Tidier<'_> {
             // A failed edit or generation keeps the current plan so the review can go on.
             match revised {
                 Ok(revised) => plan = revised,
-                Err(err) => ui::error(&err),
+                Err(err) => self.person.tell(Told::Error(&err))?,
             }
         }
     }
@@ -959,7 +974,7 @@ impl Tidier<'_> {
                 report_fit(self.model, &fit, "message", None);
             }
             let message = commit_message(self.server, self.model, &conversation).await?;
-            review::show_proposal(&TIDY_MESSAGE_REVIEW, &message)?;
+            review::show_proposal(&TIDY_MESSAGE_REVIEW, &message, self.person)?;
             let (acceptance, message) = if args.apply {
                 (TidyMessageAcceptance::UseNew, message)
             } else {
@@ -1060,7 +1075,7 @@ async fn explain_lines(args: &WhyArgs, overrides: &Overrides) -> Result<()> {
     ));
     ui::info(status);
     if !uncommitted.is_empty() {
-        ui::info(ui::dim(&format!(
+        ui::info(ui::dim(format!(
             "   {} of its lines have uncommitted changes; the history is of the committed version.",
             uncommitted.len()
         )));
@@ -1108,7 +1123,7 @@ async fn explain_lines(args: &WhyArgs, overrides: &Overrides) -> Result<()> {
         if described.cut > 0 {
             parts.push(format!("cut {} diffs short", described.cut));
         }
-        ui::info(ui::dim(&format!(
+        ui::info(ui::dim(format!(
             "   The history is too long for the context, so git-agent {}.",
             parts.join(" and ")
         )));
@@ -1214,7 +1229,7 @@ async fn explain_commits(args: &ExplainArgs, overrides: &Overrides) -> Result<()
         && !args.branch
         && repo.is_branch(target)
     {
-        ui::info(ui::dim(&format!(
+        ui::info(ui::dim(format!(
             "   {target} is a branch, so this is its last commit; add --branch to explain the \
              whole branch."
         )));
@@ -1321,10 +1336,11 @@ async fn list_models(overrides: &Overrides) -> Result<()> {
             details.push(format!("{} tokens of context", thousands(tokens)));
         }
         if details.is_empty() {
-            ui::out(&format!("{marker} {}", shown_id(model)))?;
+            ui::out(format!("{marker} {}", shown_id(model)))?;
         } else {
-            let details = ui::dim(&details.join(", "));
-            ui::out(&format!("{marker} {:width$}  {details}", shown_id(model)))?;
+            let details = ui::dim(details.join(", "));
+            let row = format!("{marker} {:width$}  ", shown_id(model));
+            ui::out(ui::plain(row).then(details))?;
         }
     }
 
@@ -1430,7 +1446,7 @@ mod tests {
     use crate::secrets::Scanned;
     use crate::server::test_support::FakeServer;
     use conversation::test_support::configured;
-    use review::test_support::{ScriptedPerson, action_for, last_lines_of_help};
+    use review::test_support::{Heard, ScriptedPerson, action_for, last_lines_of_help};
     use tempfile::TempDir;
 
     /// A new message reaches the commit as it was written apart from whitespace, whatever
@@ -1597,11 +1613,7 @@ mod tests {
     async fn n_and_no_end_the_review_of_a_tidy_plan_without_a_plan() {
         let (_dir, repo) = isolated_repo();
         for typed in ["n", "no"] {
-            let nowhere = Config {
-                base_url: "http://127.0.0.1:9/v1".to_owned(),
-                ..Config::default()
-            };
-            let server = Server::connect(&nowhere).unwrap();
+            let server = FakeServer::answering(|_| unreachable!("n and no ask the model nothing"));
             let person = ScriptedPerson::typing(&[typed, "a"]);
             let tidier = Tidier {
                 repo: &repo,
@@ -1611,12 +1623,67 @@ mod tests {
                 person: &person,
             };
             let plan = tidy::Plan { groups: Vec::new() };
+            let shown = Heard::Shown {
+                heading: TIDY_REVIEW.heading.to_owned(),
+                text: tidy::show(&plan, &[]),
+            };
 
             let reviewed = tidier.review_plan(plan, &[]).await.unwrap();
 
             assert_eq!(reviewed, None, "{typed:?}");
             assert_eq!(person.lines_left(), 1, "{typed:?}");
+            assert_eq!(person.heard(), [shown], "{typed:?}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn warns_the_person_about_a_tidy_plan_the_model_got_wrong() {
+        let (_dir, repo) = isolated_repo();
+        let commits = tidy::test_support::commits(&["feat: a", "fix: b"]);
+        let server = FakeServer::replying(r#"[{"commit": 1, "action": "fold", "into": 2}]"#);
+        let person = ScriptedPerson::typing(&[]);
+        let tidier = Tidier {
+            repo: &repo,
+            server: &server,
+            model: &configured(100_000),
+            commits: &commits,
+            person: &person,
+        };
+
+        tidier.ask_for_plan(&[], true).await.unwrap();
+
+        let short = commits[0].id.short();
+        let warned = format!("the model folded {short} into a later commit; git-agent keeps it");
+        assert_eq!(person.heard(), [Heard::Warning(warned)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tells_the_person_a_new_tidy_plan_failed_and_keeps_showing_the_plan() {
+        let (_dir, repo) = isolated_repo();
+        let commits = tidy::test_support::commits(&["feat: a", "fix: b"]);
+        let server = FakeServer::answering(|_| Err(anyhow::anyhow!("the server went away")));
+        let person = ScriptedPerson::typing(&["r", "q"]);
+        let tidier = Tidier {
+            repo: &repo,
+            server: &server,
+            model: &configured(100_000),
+            commits: &commits,
+            person: &person,
+        };
+        let plan = tidy::Plan { groups: Vec::new() };
+
+        let reviewed = tidier.review_plan(plan, &[]).await.unwrap();
+
+        assert_eq!(reviewed, None);
+        let heard = person.heard();
+        assert_eq!(
+            person.headings(),
+            [TIDY_REVIEW.heading, TIDY_REVIEW.heading]
+        );
+        assert!(
+            matches!(&heard[1], Heard::Error(err) if err.contains("the server went away")),
+            "{heard:?}"
+        );
     }
 
     #[test]
@@ -1654,7 +1721,7 @@ mod tests {
 
     fn generate_args(arguments: &[&str]) -> GenerateArgs {
         let command = std::iter::once("git-agent").chain(arguments.iter().copied());
-        cli::try_parse_from(command).unwrap().generate
+        cli::test_support::parsed(command).generate
     }
 
     /// A repository where `git stash pop` left `f.txt` and `Kjøre plan.txt` in conflict.
@@ -1807,7 +1874,7 @@ mod tests {
         let path_text = path.to_str().unwrap();
         let mut line = vec!["git-agent", "--config", path_text, "config", "init"];
         line.extend_from_slice(args);
-        let cli = cli::try_parse_from(line).unwrap();
+        let cli = cli::test_support::parsed(line);
         init_config(&cli.settings.flag_overrides(), force)?;
         Ok(ConfigFile::read(&path)?.unwrap())
     }
@@ -1879,7 +1946,7 @@ mod tests {
         let mut line = vec!["git-agent"];
         line.extend(flags);
         line.extend(["--config", path.to_str().unwrap(), "config", "init"]);
-        let cli = cli::try_parse_from(line).unwrap();
+        let cli = cli::test_support::parsed(line);
         init_config(&cli.settings.flag_overrides(), false).unwrap();
         assert_eq!(ConfigFile::read(&path).unwrap().unwrap(), expected);
     }

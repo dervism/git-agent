@@ -68,7 +68,7 @@ pub fn report_secrets(findings: &[Finding], advice: &str) {
         redact::REDACTED
     ));
     ui::info(listing::findings(findings));
-    ui::info(ui::dim(&format!("   {advice}")));
+    ui::info(ui::dim(format!("   {advice}")));
 }
 
 /// Lists the secrets the commits add, which the model gets as `[REDACTED]`.

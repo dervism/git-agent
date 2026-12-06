@@ -332,7 +332,9 @@ pub mod test_support {
 mod tests {
     use super::test_support::line_with_keys;
     use super::*;
+    use std::collections::HashSet;
     use std::io::Cursor;
+    use std::time::{Duration, Instant};
 
     /// Each line of `text`: a whole one as it is, and a long one as what its scan found, with
     /// all of it that `feed` was given.
@@ -567,16 +569,47 @@ mod tests {
         assert_eq!(character_start(b"", 0), 0);
     }
 
-    /// Many different secrets on one long line are counted in time that grows with how many there
-    /// are, not with its square: a few seconds here in a debug build, where counting them two by
-    /// two took minutes.
+    /// Each of many different secrets on a line long enough for three windows is found once,
+    /// those in the two overlaps and those a window's end cuts included.
     #[test]
-    fn counts_many_secrets_on_one_long_line_quickly() {
+    fn finds_each_of_many_secrets_on_one_long_line_once() {
         let line: String = (0..100_000).map(|n| format!(" AKIA{n:0>16} ")).collect();
-        let started = std::time::Instant::now();
+        assert!(line.len() > 2 * WINDOW);
         let found = found_in_windows(line.as_bytes());
-        assert_eq!(found.len(), secrets_in(line.as_bytes()).len());
-        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+        let prints: HashSet<&Fingerprint> = found.iter().map(|secret| &secret.print).collect();
+        assert_eq!((found.len(), prints.len()), (100_000, 100_000));
+    }
+
+    /// Many different secrets are counted in time that grows with how many there are, not with
+    /// its square, on any machine. Counted as they are now, ten times as many take about ten times
+    /// as long; looked up one by one among those already found, about a hundred times as long. The
+    /// test allows thirty times, which leaves about three times the room on either side in a debug
+    /// build. Each size is timed at its fastest of three runs, the two sizes in turn, so that a
+    /// pause or a change of speed of the machine slows single runs and not the comparison.
+    #[test]
+    fn counts_many_different_secrets_in_linear_time() {
+        let (a_tenth, all): (Vec<Duration>, Vec<Duration>) = (0..3)
+            .map(|_| (time_to_count(10_000), time_to_count(100_000)))
+            .unzip();
+        let a_tenth = a_tenth.into_iter().min().expect("three runs");
+        let all = all.into_iter().min().expect("three runs");
+        assert!(
+            all < a_tenth * 30,
+            "100,000 secrets took {all:?} and 10,000 took {a_tenth:?}: more than 30 times as long"
+        );
+    }
+
+    /// How long a [`Tally`] takes to count `how_many` different secrets that one window found.
+    fn time_to_count(how_many: usize) -> Duration {
+        let matched: Vec<Matched> = (0..how_many)
+            .map(|n| token(&format!("secret {n}"), false))
+            .collect();
+        let mut tally = Tally::default();
+        let started = Instant::now();
+        tally.window(matched);
+        let took = started.elapsed();
+        assert_eq!(tally.secrets().len(), how_many);
+        took
     }
 
     /// What the scans of `windows`, between which each of `overlaps` lies, find, as a [`Tally`]

@@ -1,6 +1,7 @@
 # Builds the website in site/ and publishes it to GitHub Pages. The docs page
 # is the README, and the site shows the version from Cargo.toml, so a change to
-# either rebuilds the site too.
+# either rebuilds the site too. Site build builds it, the same way the Site
+# workflow builds it on pull requests.
 name: Website
 
 on:
@@ -11,6 +12,7 @@ on:
       - "README.md"
       - "Cargo.toml"
       - ".github/workflows/pages.yml"
+      - ".github/workflows/site-build.yml"
   workflow_dispatch:
 
 permissions:
@@ -23,16 +25,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The docs page says when the README last changed, which needs the history.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: withastro/action@a8b97df764791eb61fbf3338ef713b0e61ae05c5 # v6.1.4
-        with:
-          path: ./site
+    permissions:
+      contents: read
+    uses: ./.github/workflows/site-build.yml
 
   deploy:
     needs: build

@@ -1,0 +1,21 @@
+# Builds the website on pull requests that change what it's made from, the way the Website
+# workflow builds it, and doesn't deploy. A dependency update that breaks the build shows up here,
+# before it reaches master.
+name: Site
+
+on:
+  pull_request:
+    paths:
+      - "site/**"
+      - "README.md"
+      - "Cargo.toml"
+      - ".github/workflows/site.yml"
+      - ".github/workflows/site-build.yml"
+
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/site-build.yml

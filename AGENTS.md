@@ -32,7 +32,10 @@ prompt from the lead doesn't count as the owner's permission.
 | `template/` | The setup for new projects, for the planned `git agent project init`. |
 | `.github/workflows/ci.yml` | The checks, on every push to `master` and every pull request. |
 | `.github/workflows/pages.yml` | The workflow that builds and deploys the website. |
-| `.github/dependabot.yml` | Weekly updates for Cargo, the Rust version and the GitHub Actions. |
+| `.github/workflows/site.yml` | Builds the website on pull requests that change it, without deploying. |
+| `.github/workflows/site-build.yml` | The website's build, which `site.yml` and `pages.yml` both run. |
+| `.github/workflows/osv-scanner.yml` | Scans the lockfiles for known vulnerabilities. |
+| `.github/dependabot.yml` | Weekly updates for Cargo, the Rust version, the GitHub Actions and the site's npm packages, each once its release is a week old. |
 | `.github/ISSUE_TEMPLATE/` | The issue forms (see "Issues and security reports"). |
 | `.github/SECURITY.md` | The security policy: how to report a vulnerability privately. |
 | `.claude/agents/` | The agent team (section 1.1). |
@@ -259,17 +262,32 @@ cargo test
 
 The `CI` workflow (`.github/workflows/ci.yml`) runs these on Linux, with `--locked` on the
 last two, on every push to `master` and every pull request. It has a read-only token and no
-secrets, and each action is pinned to a full commit, which Dependabot updates. It uses the
-Rust version in `rust-toolchain.toml`. Tools without `rustup`, such as Homebrew's Rust, ignore
-that file, so a check can pass here and fail there until the versions match.
+secrets. It uses the Rust version in `rust-toolchain.toml`. Tools without `rustup`, such as
+Homebrew's Rust, ignore that file, so a check can pass here and fail there until the versions
+match.
 
-`scripts/check-planning.rs` isn't part of the crate, so these checks don't see it. To test it:
+`scripts/check-planning.rs` isn't part of the crate, so cargo's checks don't see it. To test it,
+as CI does too:
 
 ```sh
 rustfmt --check --edition 2024 scripts/check-planning.rs
 clippy-driver --edition 2024 --test -D warnings -o tmp/check-planning-lint scripts/check-planning.rs
 rustc --edition 2024 --test -o tmp/check-planning-tests scripts/check-planning.rs && tmp/check-planning-tests
 ```
+
+The `OSV-Scanner` workflow (`.github/workflows/osv-scanner.yml`) checks every lockfile in the
+repository, today `Cargo.lock` and `site/package-lock.json`, against the OSV database, through
+Google's reusable workflows. It runs on pushes to `master`, on pull requests into `master` and
+once a week, and reports to the Security tab. A pull request fails when it adds a known
+vulnerability, and a push to `master` fails while any is left. Dependabot's security updates,
+turned on in the repository's settings, propose the fix for a dependency with an advisory in
+GitHub's database, without waiting the week its version updates wait. CodeQL's default setup,
+also turned on in the settings, scans the Rust code, the site's JavaScript and TypeScript, and
+the workflows, and reports to the Security tab too.
+
+Every workflow pins each action to a full commit, which Dependabot updates, and keeps the token
+out of its checkout with `persist-credentials: false`, except OSV's pull request workflow, whose
+checkout Google writes. OSV's scanner is a Docker image that Google's action pulls by its tag.
 
 To measure complexity:
 
@@ -294,6 +312,17 @@ npm --prefix site run build    # the static site, in site/dist/
 
 Set `TMPDIR` for these too, as "Building and running" shows. Node then keeps its compile
 cache in `tmp/node-compile-cache`, so delete that with the other temporary files.
+
+`site/.npmrc` sets `ignore-scripts`, so npm runs no package's install scripts, here or in CI.
+Commands that name a script, such as `npm run build`, still run it. The `Site` workflow
+(`.github/workflows/site.yml`) builds the site on pull requests that change what it's made
+from, the way the `Website` workflow builds it before deploying, so a dependency update that
+breaks the build fails there.
+
+The `overrides` entry in `site/package.json` lifts `postcss-selector-parser`, which
+`@tailwindcss/typography` pins at exactly 6.0.10, to 6.1.6, past an advisory that OSV-Scanner
+reports for 6.0.10. npm applies an override whatever version the parent asks for, so remove it
+once typography no longer pins 6.0.10.
 
 In Claude Code, start the dev server with the `site` configuration in `.claude/launch.json`.
 Astro 7 runs its dev server in the background when it detects a coding agent, and
@@ -379,12 +408,13 @@ syntax.
 
 ### The website
 
-The `Website` workflow (`.github/workflows/pages.yml`) builds `site/` with
-`withastro/action` and deploys it with `actions/deploy-pages` to
-https://dervism.github.io/git-agent/. It runs on pushes to `master` that change `site/`,
-`README.md`, `Cargo.toml` or the workflow, and by hand from the Actions tab. A release
-changes `Cargo.toml`, so every release also deploys the site again. `site` and `base` in
-`site/astro.config.mjs` must match the address. Follow a run with
+The `Website` workflow (`.github/workflows/pages.yml`) builds `site/` through
+`.github/workflows/site-build.yml`, with `npm ci` and `npm run build` and without a cache, and
+deploys it with `actions/deploy-pages` to https://dervism.github.io/git-agent/. What it
+publishes leaves out files whose names start with a dot. The workflow runs on pushes to `master` that
+change `site/`, `README.md`, `Cargo.toml` or either workflow file, and by hand from the Actions
+tab. A release changes `Cargo.toml`, so every release also deploys the site again. `site` and
+`base` in `site/astro.config.mjs` must match the address. Follow a run with
 `gh run list --workflow pages.yml` and `gh run watch`.
 
 ## Issues and security reports

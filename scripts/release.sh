@@ -162,7 +162,8 @@ archive="$repo_url/archive/refs/tags/$tag.tar.gz"
 if ! gh repo view "$tap_repo" >/dev/null 2>&1; then
     step "No Homebrew tap at $tap_repo; skipping the formula"
 else
-    tap_dir=$(mktemp -d)
+    # A template, because macOS's mktemp -d without one ignores TMPDIR.
+    tap_dir=$(mktemp -d "${TMPDIR:-/tmp}/$crate-tap.XXXXXX")
     gh repo clone "$tap_repo" "$tap_dir" -- --quiet
     if grep -qF "\"$archive\"" "$tap_dir/$formula"; then
         step "The Homebrew formula is already at $version"

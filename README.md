@@ -2,22 +2,15 @@
 
 [![crates.io](https://img.shields.io/crates/v/git-agent.svg)](https://crates.io/crates/git-agent)
 
-git-agent writes git commit messages for your changes with a language model, either
+git-agent writes `git commit` messages for your changes with a language model, either
 one running on your own machine (LM Studio, Ollama, llama.cpp, vLLM) or one from a
 cloud provider such as OpenAI, Anthropic or OpenRouter. You review each proposed
 message, then commit it, edit it, regenerate it, or tell the model what to change.
 Models make mistakes, so read each message before you commit it.
-[Mistakes and speed](#mistakes-and-speed) says what to expect.
 
 The same model also names new branches, splits a large change into several commits,
 tidies commits before you push them, and writes pull requests for GitHub. It can
 explain why code looks the way it does, or what a set of commits changed.
-
-## Why I made git-agent
-
-I made git-agent mainly to get the commit message generation from IntelliJ IDEA
-without running IDEA. IDEA uses nearly 3-4 GB of RAM, and I need that memory for
-running local language models. git-agent has since evolved into more than just generating single commit messages; it now has advanced features to help you automate more of your workflow and chores in a git repo.
 
 ## Install
 

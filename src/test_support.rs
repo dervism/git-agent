@@ -1,4 +1,4 @@
-//! What tests of more than one feature share.
+//! Test helpers that modules in different layers share.
 
 /// Picks that come out the same on every run, for tests that try many cases.
 pub struct Picks(u64);

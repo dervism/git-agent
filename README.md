@@ -82,7 +82,7 @@ git agent branch fix login # name a new branch after what it is for, then create
 git agent split            # split the changes into several commits
 git agent tidy             # reword unclear messages and fold fixes, before you push
 git agent pr               # write a pull request for the branch, then create it
-git agent why src/fit.rs:120  # explain why a line is the way it is
+git agent why src/conversation/fit.rs:15  # explain why a line is the way it is
 git agent explain          # explain the last commit, a range, a branch or a pull
 ```
 
@@ -404,7 +404,7 @@ prints the command that undoes the tidy-up:
    63b8816 feat(export): add optional CSV header support
    7d6754a docs: document the export
    bf40777 test(export): add a test for the CSV header
-   To undo: git reset --keep 237af0f
+   To undo: git reset --keep 237af0f6c1d84b2e9a07f3c5e18d6b4a92c0e7f1
 ```
 
 If folding a commit into an earlier one conflicts with the commits between them,
@@ -496,10 +496,10 @@ anything in the repository.
 `git agent why` explains lines of code from their history.
 
 ```sh
-git agent why src/fit.rs:120              # one line
-git agent why src/fit.rs:120-140          # a range of lines
-git agent why src/fit.rs:share            # a function
-git agent why src/fit.rs:120 "why 400?"   # ask something specific
+git agent why src/conversation/fit.rs:15             # one line
+git agent why src/conversation/fit.rs:184-202        # a range of lines
+git agent why src/conversation/fit.rs:share          # a function
+git agent why src/conversation/fit.rs:15 "why 400?"  # ask something specific
 ```
 
 The model gets the lines with some code around them, the commit that last changed
@@ -639,9 +639,11 @@ export GIT_AGENT_API_KEY="your-api-key"
 
 Before git-agent sends anything to the model, it looks for secrets in it and replaces
 each one with `[REDACTED]`. That covers the diff, the commit messages of pull requests
-and explained commits, the commits that `git agent tidy` sends, and the code and
-history that `git agent why` sends. The model still sees that something was there,
-but the secret itself never goes into a prompt, whichever server you use.
+and explained commits, the commits that `git agent tidy` sends, the code and history
+that `git agent why` sends, and the GitHub issue that `git agent branch` names a branch
+after. The model still sees that something was there, but a secret git-agent finds
+never goes into a prompt, whichever server you use. It finds the kinds listed under
+[What git-agent recognizes](#what-git-agent-recognizes).
 
 git-agent reads every diff as git stores the files, without the textconv drivers
 that turn a file into readable text for `git diff`. So a file that git-crypt
@@ -900,11 +902,16 @@ Make sure these pass:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
 The tests create temporary git repositories and don't need a running model server.
+
+What git-agent writes to the terminal rests on four files: `src/safe_text.rs`,
+`src/ui/ask.rs`, `src/ui/gate.rs` and `src/ui/styled.rs`. A test pins each of them, so
+a change to one fails until a maintainer has reviewed it for security and set its new
+pin. If your pull request changes one of them, say so in its description.
 
 ## License
 

@@ -33,22 +33,50 @@ the app and in the interface between the app and the model.
 Start from these places. They are pointers, not findings: verify each one in the code.
 
 - What leaves the machine. Diffs, file contents, commit messages, blame and history, and
-  GitHub issue text go to the model server in the conversation that `src/prompt.rs` builds,
-  through `src/server/` (`openai.rs`, `anthropic.rs`, `http.rs`). `src/redact.rs` replaces
-  secrets before they are sent. The `on_secrets` setting (`src/config.rs`) decides whether
-  git-agent refuses, or only warns, when a commit, push or pull request would add a secret.
+  GitHub issue text go to the model server in the conversation that `src/conversation/`
+  builds from the prompts in `src/prompt.rs`, through `src/server/` (`openai.rs`,
+  `anthropic.rs`, `http.rs`). `src/secrets/redact.rs` replaces secrets before they are sent.
+- The secret checks (`src/secrets.rs` and `src/secrets/`), which read what a commit, a push or
+  a pull request would publish. The `on_secrets` setting (`src/config.rs`) decides whether
+  git-agent refuses, or only warns. They run on the changes before the model sees them
+  (`check_changes`, in `generate` in `src/main.rs` and in `src/split/flow.rs`), on a commit and
+  a push (`src/delivery.rs`), and on a pull request (`pull_request` in `src/main.rs`). Tidy only
+  warns about secrets in the commits it tidies, whatever the setting (`warn_about_commits`).
 - Untrusted text that reaches the model: everything in the repository, commit messages,
   branch names, and issues fetched with `gh` (`src/github.rs`). Treat all of it as a
   channel for prompt injection.
 - Model output that becomes an action: commit messages; branch names (`src/branch.rs`,
-  checked with `git check-ref-format` in `src/git.rs`); split and tidy plans (`src/split.rs`,
-  `src/tidy.rs`), where the tidy rewrite runs `exec` lines quoted with `shell_quote` in
-  `src/git.rs`; pull request titles and bodies passed to `gh`; and changes to `.gitignore`
-  (`src/untracked.rs`).
-- Processes git-agent starts: `git`, `gh`, and the user's editor (`edit_file` in
-  `src/git.rs`). Hooks are turned off for the tidy rewrite (`NO_HOOKS` in `src/git.rs`).
+  checked with `git check-ref-format` in `src/git.rs`); split plans (`src/split.rs`); tidy
+  plans (`src/tidy.rs`), where git-agent refuses any rebase todo line it doesn't write itself
+  (`refuse_todo_lines_tidy_doesnt_write` in `src/git.rs`); pull request titles and bodies
+  passed to `gh`; and the `gh pr create` command shown after a failed pull request, with the
+  model's title quoted by `shell_quote` (`create_command` in `src/main.rs`).
+- Repository content that becomes an action: the names of untracked files that `--all` writes
+  into `.gitignore` (`add_to_gitignore` in `src/staging/untracked.rs`). No model is involved,
+  but the names come from the repository.
+- Untrusted text that reaches the terminal: model replies, file names, commit messages and
+  git's own errors. Everything git-agent itself prints goes through `src/ui/gate.rs`, as
+  `Styled` text (`src/ui/styled.rs`) that `src/safe_text.rs` escapes; `src/ui/ask.rs` draws
+  prompts past the gate with `Label`s only. `REVIEWED` in `src/layers.rs` pins these four files
+  to your last review of them. Other output reaches the terminal past the gate, as the module
+  doc of `src/ui.rs` lists: child processes such as `git push` and `git commit`, with the
+  remote's and the hooks' output; clap's help and errors; and panic messages.
+- Processes git-agent starts. `src/layers.rs` limits them to `src/git.rs` and
+  `src/git/worktree.rs` (git), `src/github.rs` (`gh`), `src/split/command.rs` (the user's
+  `split --check` command) and `src/temp.rs` (`chmod`). `edit_file` in `src/git.rs` runs the
+  user's editor. Hooks are off (`NO_HOOKS` in `src/git.rs`) for the git that git-agent runs on
+  its own behalf: in the temporary worktree, and on a scratch index (`Repo::without_hooks`). The
+  user's commits run their hooks, and `src/delivery.rs` checks what they made.
+- The temporary worktree (`src/git/worktree.rs`), where tidy rewrites commits and
+  `split --check` runs. It must leave the user's work tree, index and branches alone, whatever
+  the environment points git at.
+- Errors and messages that could echo credentials: `src/git/failure.rs` shows each URL in a
+  failed git command without its user name and password.
 - API keys, kept in the macOS Keychain (`src/api_keys.rs`) and never in a file.
-- Temporary files, from `std::env::temp_dir()` in `src/menu.rs` and `src/git.rs`.
+- Temporary files: in the private folders that `PrivateDir` (`src/temp.rs`) makes under
+  `std::env::temp_dir()`, and in the repository's git folder through `Repo::git_path`, such as
+  the messages, todo, index and attributes files named `GIT_AGENT_*` (`src/git.rs`,
+  `src/main.rs`, `src/split/flow.rs`) and the files the editor opens (`src/review/editor.rs`).
 - Settings that change where data goes: server addresses and providers (`src/config.rs`,
   `src/providers.rs`).
 

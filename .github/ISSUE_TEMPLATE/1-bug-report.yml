@@ -31,6 +31,7 @@ body:
     id: command
     attributes:
       label: Command
+      description: A secret the checks missed is a security problem. Report it privately, as the [security policy](https://github.com/dervism/git-agent/security/policy) describes.
       options:
         - git agent (commit message)
         - git agent --all (untracked files check)
@@ -42,6 +43,7 @@ body:
         - git agent explain
         - git agent models
         - git agent config
+        - The secret checks (a commit, push or pull request refused or warned about)
         - Something else
     validations:
       required: true

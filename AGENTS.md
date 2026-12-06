@@ -41,7 +41,7 @@ prompt from the lead doesn't count as the owner's permission.
 | `README.md` | The user documentation. The website's docs page is made from it. |
 | `Cargo.toml`, `Cargo.lock` | The crate manifest and the locked dependency versions. |
 | `rust-toolchain.toml` | The Rust version CI uses. |
-| `clippy.toml` | Keeps writes to the terminal in `ui/gate.rs`, which writes only the `Shown` text `ui/styled.rs` makes. |
+| `clippy.toml` | Keeps writes to the terminal in `ui/gate.rs`, which writes only the `Shown` text `ui/styled.rs` makes, and reading the command line in `cli::parse`. |
 | `LICENSE` | The MIT License, for the application. |
 
 ### Private documents
@@ -60,47 +60,54 @@ exist only on this machine, which has these consequences:
 
 ### Modules
 
-`src/main.rs` declares every module, parses the command line, and runs the flow of each
-command, including the default one that writes a commit message (`generate`).
+`src/main.rs` declares the top-level modules, parses the command line, and runs the flow of each
+command but two: `split` and the settings menu run their own, in `split/flow.rs` and
+`menu.rs`. The default command, which writes a commit message, is `generate`.
 
-The modules for single commands:
+The modules form layers, which the tests in `src/layers.rs` check over the source: the command
+line on top, then the features, the steps they share, and the core. A feature uses shared steps
+and the core, never another feature. A shared step uses the core, and another shared step only
+where `SHARED_EDGES` allows. The core uses only the core. No module is part of a cycle. Every
+`crate::` path counts, in tests too. `KNOWN` lists the uses that still break a rule, and it may
+only shrink. A new top-level module needs its layer in `LAYERS`, and every new file a row here.
+Each parent declares its own modules. A module only the tests use is declared with `#[cfg(test)]`,
+and its name goes into `TEST_MODULES` in `src/layers.rs`.
+
+The command line:
+
+| Module | What it does |
+| --- | --- |
+| `cli.rs` | The command-line arguments, with clap. |
+| `exit.rs` | How a failed run ends: the status git-agent exits with, and whether the user is told why. |
+
+The features, one for each of these commands:
 
 | Module | What it does |
 | --- | --- |
 | `split.rs` | `git agent split`: cuts a change into units (hunks or whole files) and settles the model's plan into commits. |
-| `split/flow.rs` | The steps of `git agent split`, from the changes to the commits. |
+| `split/flow.rs` | The steps of `git agent split`: from the changes to a plan the user accepts, to commits that hold up, and to the commits. |
 | `split/dry_run.rs` | Builds the tree each planned commit will leave, in a temporary index, before any commit is made. |
 | `split/check.rs` | `split --check`: which trees to run the command on, in what order, and what each result means. |
 | `split/command.rs` | Runs the `--check` command once, and stops it at the time limit or on a signal. |
 | `split/signals.rs` | The signals that stop a check, and keeping them working after one. |
 | `split/kinds.rs` | Tells commits with only documentation or only tests by their files, for their order and type. |
+| `split/references/mod.rs` | Orders a plan's commits so that each comes after the commit that adds a new file it refers to. |
+| `split/references/order.rs` | The order of a plan's commits, given which commits each has to come after. |
+| `split/references/rust.rs` | Reads Rust source, a line at a time, for the modules it declares and refers to. |
 | `tidy.rs` | `git agent tidy`: plans which unpushed commits to reword or fold, and writes the rebase todo. |
 | `branch.rs` | `git agent branch`: names a branch after a description, a GitHub issue or the uncommitted changes. |
 | `why.rs` | `git agent why`: reads the target (a line, a range of lines or a function), and describes its blame and history for the model. |
 | `explain.rs` | `git agent explain`: picks the commit, range, branch or last pull to explain. |
-| `untracked.rs` | The check of untracked files before `--all` stages them. |
-| `staging.rs` | What happens before the changes are read: refusing unresolved conflicts, staging for `--all`, and warning about submodule changes the diff hides. |
 | `menu.rs` | `git agent config`: the interactive settings menu. |
 | `menu/answer.rs` | What the user chose in one step of the menu, and how it changes the config file. |
 
-The modules the commands share:
+The steps the features share:
 
 | Module | What it does |
 | --- | --- |
-| `cli.rs` | The command-line arguments, with clap. |
-| `git.rs` | The wrapper around the `git` command line (`Repo`). |
-| `git/names.rs` | How git writes file names, and the readable form git-agent shows them in. |
-| `git/lossless.rs` | Text that holds any bytes, so a patch of a file that isn't UTF-8 reaches `git apply` unchanged. |
-| `git/worktree.rs` | `TempWorktree`: a temporary checkout that leaves the user's work tree, index and branches alone. |
-| `git/commit_id.rs` | `CommitId`: a commit, the same as another by its full hash, shown by the abbreviation git gives it. |
-| `git/tips.rs` | Where HEAD and the refs point before a commit and after it, and the commits new between: what a commit and its hooks made. |
-| `temp.rs` | `PrivateDir`: a temporary folder that only your user account can enter. |
-| `github.rs` | Pull requests and issues through the GitHub CLI, `gh`. |
-| `prompt.rs` | Builds the conversation sent to the model for every command, and cleans up its replies. |
-| `server/` | Model servers: the `ModelServer` interface (`mod.rs`), `openai.rs`, `anthropic.rs` and `http.rs`. |
-| `providers.rs` | The servers and providers git-agent knows the address of. |
-| `models.rs` | Choosing the model, and the context size to fit the prompt into. |
-| `fit.rs` | Shortens a diff to a size limit. |
+| `staging.rs` | What happens before the changes are read: refusing unresolved conflicts, staging for `--all`, and warning about submodule changes the diff hides. |
+| `staging/untracked.rs` | The check of untracked files before `--all` stages them. |
+| `delivery.rs` | Committing and pushing: the steps that record and publish what the user accepted. |
 | `secrets.rs` | The secret checks: refusing or warning when a commit, a push or a pull request would add secrets. |
 | `secrets/finding.rs` | What a scan finds and where (`Finding`, `Place`), as the scans, the checks and the flows name it, and when a finding listed before holds a later one. |
 | `secrets/checks.rs` | What a run's checks go by (`Checks`): the setting, and what the checks of commits found, which the push doesn't list again. |
@@ -112,6 +119,42 @@ The modules the commands share:
 | `secrets/publication.rs` | Reads what a commit or a push publishes for secrets, as git streams it. |
 | `secrets/contents.rs` | Reads the whole content of files a diff shows only as binary. |
 | `secrets/lines.rs` | Text read a line at a time in bounded memory, a long line in windows that overlap. |
+| `review.rs` | The review of a proposal: what it shows, the choices and the keys that pick them, and the person who reviews it. |
+| `review/editor.rs` | Editing a proposal in the user's editor. |
+| `review/revise.rs` | Shows a proposal, and revises it with the model until the user accepts it or quits. |
+| `review/terminal.rs` | The person at the terminal, behind the ports that reviews and discussions ask through. |
+| `conversation.rs` | Talking to the model: what the steps below do together, from choosing the model to telling the user what was sent. |
+| `conversation/models.rs` | Choosing the model, and the context size to fit the prompt into. |
+| `conversation/budget.rs` | The model's context as a budget: what text costs in tokens, the room kept for the reply, and what that leaves. |
+| `conversation/fit.rs` | Shortens a diff to a size limit, keeping as much of the changes as it can. |
+| `conversation/messages.rs` | Builds the conversation for the model, in the room its context leaves. |
+| `conversation/exchange.rs` | Sends the conversation and reads the reply: connecting, generating a message, and a discussion with follow-up questions. |
+| `conversation/reply.rs` | Cleans up the model's reply, so that what's shown is what gets committed. |
+| `conversation/report.rs` | What git-agent tells the user about the model it uses and how much of the changes fit. |
+| `prompt.rs` | The prompts of each command, until each moves into its feature. `LAYERS` counts it as part of `conversation`, so the two use each other freely. |
+
+The core:
+
+| Module | What it does |
+| --- | --- |
+| `git.rs` | The wrapper around the `git` command line (`Repo`). |
+| `git/names.rs` | How git writes file names, and the readable form git-agent shows them in. |
+| `git/lossless.rs` | Text that holds any bytes, so a patch of a file that isn't UTF-8 reaches `git apply` unchanged. |
+| `git/blob.rs` | A blob's content, read as git streams it, so a large one needn't be held whole, and many small ones read through one git. |
+| `git/diff.rs` | git's diff text: cut into one part per file, without the header lines that only repeat the first or name blobs. |
+| `git/settings.rs` | git's settings, read as git reads them, booleans included. |
+| `git/failure.rs` | How a failed git command is shown: the command and git's error, each URL in them without its user name and password. |
+| `git/push.rs` | Pushing a branch: where a bare `git push` would send it, what is there already, what came in from upstream, and a push of one checked commit. |
+| `git/worktree.rs` | `TempWorktree`: a temporary checkout that leaves the user's work tree, index and branches alone. |
+| `git/commit_id.rs` | `CommitId`: a commit, the same as another by its full hash, shown by the abbreviation git gives it. |
+| `git/tips.rs` | Where HEAD and the refs point before a commit and after it, and the commits new between: what a commit and its hooks made. |
+| `github.rs` | Pull requests and issues through the GitHub CLI, `gh`. |
+| `server/mod.rs` | Model servers: the `ModelServer` interface, and `Server`, which connects to the one the config names. |
+| `server/request.rs` | What goes to a model (`Request`) and what comes back (`Reply`). |
+| `server/openai.rs` | The OpenAI-compatible API of LM Studio, Ollama, llama.cpp, vLLM and most cloud providers, and the context sizes those servers report. |
+| `server/anthropic.rs` | Anthropic's Messages API. |
+| `server/http.rs` | JSON over HTTP, with the error messages git-agent gives for every server. |
+| `providers.rs` | The servers and providers git-agent knows the address of. |
 | `api_keys.rs` | API keys in the macOS Keychain, so they are never written to a file. |
 | `config.rs` | The settings, and the order of the places they come from. |
 | `config/file.rs` | The config file as the user wrote it (`ConfigFile`): only the settings they set. |
@@ -119,11 +162,20 @@ The modules the commands share:
 | `config/render.rs` | Writes the config file, with each setting that isn't set as a commented line. |
 | `config/write.rs` | Replaces a file whole, readable only by its owner. |
 | `config/parse_error.rs` | Says what is wrong with a config file without repeating what it holds. |
-| `ui.rs` | Terminal output and the review prompt. Everything it prints is escaped by `Styled` and written through the gate. |
+| `temp.rs` | `PrivateDir`: a temporary folder that only your user account can enter. |
+| `ui.rs` | Terminal output, and reading what the user types. Everything it prints is escaped by `Styled` and written through the gate. |
 | `ui/gate.rs` | `Gate`: git-agent's own writer to stdout and stderr, which two functions take. It writes only `Shown` text. |
 | `ui/styled.rs` | `Styled`: text in pieces, each with one style, so that only git-agent's own styles reach the terminal and any in the text are escaped. It makes the `Shown` text the gate writes. |
 | `ui/ask.rs` | The prompts `inquire` draws, such as the settings menu's. They are drawn past `ui`'s gate, so they take only `Label`s that `safe_text` made. |
 | `safe_text.rs` | Escapes or removes the characters that could change the terminal or hide text, and makes the `Label`s that may be drawn past `ui`'s gate. |
+
+Only in the tests:
+
+| Module | What it does |
+| --- | --- |
+| `test_support.rs` | Test helpers that modules in different layers share, such as `Picks`. `LAYERS` puts it in the core, so it uses only the core. |
+| `layers.rs` | The layer rules above, and the rules that keep the terminal and the model safe, checked over the source (see "Testing and checks"). |
+| `layers/rust_source.rs` | Reads Rust source well enough to tell which module uses which. |
 
 ## Building and running
 
@@ -151,12 +203,45 @@ in a test directory from walking up into this repository.
 
 The tests are unit tests, in a `mod tests` at the end of the module they test. Tests that
 need git create throwaway repositories and run the real `git`. None of them need a model
-server. `api_keys::tests::keychain_round_trip` is ignored, because it needs the macOS
-Keychain. `split::signals::tests::signals_end_the_program_after_a_check_while_it_waits` is
-ignored on macOS only, because it starts a copy of the test binary, which Gatekeeper can stall
-there; CI runs it on Linux. `cli::tests::environment_variables_are_used_but_not_saved` is
-ignored on macOS for the same reason: it starts a copy of the test binary, as the signals test
-does, and CI runs it on Linux.
+server.
+
+Helpers that the tests of several modules use are in a `#[cfg(test)] pub mod test_support` in
+the module that owns what they build, such as `git`, `secrets`, `conversation`, `review`, `tidy`,
+`cli` and `ui`. `src/test_support.rs` holds the helpers that modules in different layers share.
+
+Some tests are ignored:
+
+- `api_keys::tests::keychain_round_trip` needs the macOS Keychain.
+- `layers::tests::shows_the_current_pins` is run by hand during a security review (see below).
+- Three tests start a copy of the test binary, which Gatekeeper can stall on macOS. They are
+  ignored there, and CI runs them on Linux:
+  `split::signals::tests::signals_end_the_program_after_a_check_while_it_waits`,
+  `cli::tests::environment_variables_are_used_but_not_saved` and
+  `git::tests::rewrites_in_its_worktree_with_git_dir_and_work_tree_set`. The copy runs a helper
+  that is ignored everywhere and does nothing on its own: `split::signals::tests::helper`,
+  `cli::tests::environment_helper` and `git::tests::rewrite_helper`. On macOS, run the three by
+  hand with `cargo test -- --ignored --exact` and their names.
+
+The layer tests in `src/layers.rs` check the source as a whole:
+
+- the layers of the modules (see "Modules");
+- that only `ui/gate.rs` writes to the terminal, that nothing turns off the lints that keep it so,
+  in the source or in a manifest or `clippy.toml`, and that `rustfmt` reads no config of its own;
+- that the compiler reads the same files the checks read, and that each file is the module its
+  parent declares;
+- that one place each sends to the model, commits and pushes, that only `server` talks over the
+  network and only a few files start processes, and that the crate forbids unsafe code;
+- that only `cli` uses clap, only a few files open files for writing, and no module defines or
+  imports macros outside tests;
+- that `Cargo.toml` adds no code the checks don't read: no build script, no path or git
+  dependency, no `[patch]` or `[replace]`, and no targets of its own.
+
+`REVIEWED` in `src/layers.rs` pins the four files the terminal output rests on, `safe_text.rs`,
+`ui/ask.rs`, `ui/gate.rs` and `ui/styled.rs`, by a hash and the date of the security review that
+approved them. A change to one of them fails `the_files_the_terminal_rests_on_are_as_reviewed`
+until `security-architect` has reviewed it. Then
+`cargo test shows_the_current_pins -- --ignored` fails on purpose, with the current pins in its
+message. They go into `REVIEWED` with the date, in the same change. Never set a pin to make the test pass without that review.
 
 On macOS, Gatekeeper assesses each freshly built program a test run starts, such as the test
 binary and the hook scripts the tests write. Under load that can stall the machine. Add the app

@@ -1,6 +1,7 @@
 //! A temporary checkout of the repository, for work that shouldn't touch the
 //! user's work tree, index or branches.
 
+use super::failure::failure_in_worktree;
 use super::{NO_HOOKS, Repo};
 use crate::temp::{self, PrivateDir, make_writable};
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,10 @@ const FOLDER_LABEL: &str = "worktree";
 /// The checkout inside the private folder: `git worktree add` wants a path that
 /// doesn't exist yet, and this leaves room beside it for the worktree's owner.
 const CHECKOUT: &str = "checkout";
+/// The variables among git's local ones that hold settings the user gave a git command, as
+/// `git -c` does, and not where a repository is. Commands in the checkout keep them, as git-agent's
+/// other git commands do; git-agent's own `-c` settings come after them and win.
+const USER_SETTINGS: [&str; 2] = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
 
 /// A detached worktree in a private folder, removed when this is dropped.
 pub struct TempWorktree {
@@ -45,10 +50,11 @@ impl TempWorktree {
             owner,
             path,
             folder,
-            repository_variables: variables.lines().map(str::to_owned).collect(),
+            repository_variables: repository_variables(&variables),
         })
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -59,7 +65,8 @@ impl TempWorktree {
     }
 
     /// A command that runs in the checkout, without inheriting the variables
-    /// that tie git-agent to its own repository, such as `GIT_DIR`.
+    /// that tie git-agent to its own repository, such as `GIT_DIR`. The settings
+    /// given to git-agent's git, as `git -c` gives them, stay.
     pub fn isolated_command(&self, program: &str) -> Command {
         let mut command = Command::new(program);
         command.current_dir(&self.path);
@@ -94,16 +101,13 @@ impl TempWorktree {
             to,
         ];
         let output = self
-            .git_command(&args)
+            .git_in_own_group(&args)
             .output()
             .context("failed to run git; is it installed?")?;
         match output.status.code() {
             Some(0) => Ok(false),
             Some(1) => Ok(true),
-            _ => bail!(
-                "`git diff` failed in the temporary worktree: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            _ => bail!(failure_in_worktree(&args, &output.stderr)),
         }
     }
 
@@ -113,27 +117,46 @@ impl TempWorktree {
         self.git(&["clean", "-ffdxq"])
     }
 
+    /// The commit checked out, by its full hash.
+    pub fn head(&self) -> Result<String> {
+        self.read(&["rev-parse", "HEAD"])
+    }
+
+    /// Where git keeps `name` for the checkout, such as `rebase-merge`, whether it is there or not.
+    pub fn git_path(&self, name: &str) -> Result<PathBuf> {
+        let path = self.read(&["rev-parse", "--git-path", name])?;
+        Ok(self.path.join(path))
+    }
+
     fn git(&self, args: &[&str]) -> Result<()> {
+        self.read(args).map(drop)
+    }
+
+    /// What git with `args` prints, trimmed, or git's error.
+    fn read(&self, args: &[&str]) -> Result<String> {
         let output = self
-            .git_command(args)
+            .git_in_own_group(args)
             .output()
             .context("failed to run git; is it installed?")?;
         if !output.status.success() {
-            bail!(
-                "`git {}` failed in the temporary worktree: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            bail!(failure_in_worktree(args, &output.stderr));
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
-    /// git in the checkout, without hooks. In a process group of its own, so that
-    /// Ctrl-C reaches git-agent, which stops the check, and not a git command
-    /// halfway through its work.
-    fn git_command(&self, args: &[&str]) -> Command {
+    /// git in the checkout, without hooks, in git-agent's process group, so that it can ask on the
+    /// terminal, as signing a commit may, and Ctrl-C stops it with git-agent.
+    pub(super) fn git_in_foreground(&self, args: &[&str]) -> Command {
         let mut command = self.isolated_command("git");
         command.args(["-c", NO_HOOKS]).args(args);
+        command
+    }
+
+    /// git in the checkout, without hooks, in a process group of its own, so that
+    /// Ctrl-C reaches git-agent, which stops the check, and not a git command
+    /// halfway through its work.
+    fn git_in_own_group(&self, args: &[&str]) -> Command {
+        let mut command = self.git_in_foreground(args);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command
@@ -149,6 +172,16 @@ impl Drop for TempWorktree {
             let _ = remove_registered(&self.owner, &path);
         }
     }
+}
+
+/// The variables that tie git to a repository, from `git rev-parse --local-env-vars`, which
+/// prints `listed`, one a line: all but the [`USER_SETTINGS`].
+fn repository_variables(listed: &str) -> Vec<String> {
+    listed
+        .lines()
+        .filter(|variable| !USER_SETTINGS.contains(variable))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Removes one worktree and its registration, also if its folder is gone. This
@@ -219,7 +252,7 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::test_support::{isolated_repo, run};
+    use crate::git::test_support::{assert_runs_apart_in, isolated_repo, run};
 
     /// The process ID of a process that has already ended.
     fn dead_process() -> u32 {
@@ -330,20 +363,61 @@ mod tests {
         assert!(!mark.exists());
     }
 
+    /// The checked-out commit comes by its full hash, and a worktree git can't read fails rather
+    /// than giving an empty hash.
+    #[test]
+    fn reads_the_commit_checked_out_or_fails() {
+        let (_dir, repo) = isolated_repo();
+        let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
+        let head = repo.resolve("HEAD").unwrap().unwrap();
+        assert_eq!(worktree.head().unwrap(), head);
+        fs::remove_file(worktree.path().join(".git")).unwrap();
+        let error = worktree.head().unwrap_err().to_string();
+        assert!(error.contains("rev-parse HEAD"), "{error}");
+    }
+
     #[test]
     fn keeps_the_variables_of_git_agents_repository_out_of_its_commands() {
         let (_dir, repo) = isolated_repo();
         let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
-        let command = worktree.isolated_command("true");
-        let removed: Vec<String> = command
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| name.to_string_lossy().into_owned())
-            .collect();
-        for variable in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
-            assert!(removed.iter().any(|known| known == variable), "{variable}");
-        }
-        assert_eq!(command.get_current_dir(), Some(worktree.path()));
+        assert_runs_apart_in(&worktree, &worktree.isolated_command("true"));
+    }
+
+    /// Of git's local variables, those that say where a repository is are left out, and the
+    /// settings given as `git -c` gives them stay.
+    #[test]
+    fn leaves_out_where_the_repository_is_but_not_the_users_settings() {
+        let listed =
+            "GIT_DIR\nGIT_CONFIG_PARAMETERS\nGIT_INDEX_FILE\nGIT_CONFIG_COUNT\nGIT_WORK_TREE\n";
+        assert_eq!(
+            repository_variables(listed),
+            ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]
+        );
+        assert!(repository_variables("").is_empty());
+    }
+
+    /// git in the checkout runs without hooks, and with the checkout's own variables.
+    #[test]
+    fn runs_git_without_hooks_in_the_checkout() {
+        let (_dir, repo) = isolated_repo();
+        let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
+        let command = worktree.git_in_foreground(&["status"]);
+        assert_runs_apart_in(&worktree, &command);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["-c", NO_HOOKS, "status"]);
+    }
+
+    /// The path git gives a file of the checkout's own, such as its HEAD, which names the commit
+    /// checked out; one that isn't there yet, such as `rebase-merge`, has a path too.
+    #[test]
+    fn finds_the_checkouts_own_git_files() {
+        let (_dir, repo) = isolated_repo();
+        let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
+        let head = fs::read_to_string(worktree.git_path("HEAD").unwrap()).unwrap();
+        assert_eq!(head.trim(), worktree.head().unwrap());
+        let rebase = worktree.git_path("rebase-merge").unwrap();
+        assert!(rebase.ends_with("rebase-merge"));
+        assert!(!rebase.exists());
     }
 
     #[test]

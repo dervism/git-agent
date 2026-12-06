@@ -3,6 +3,7 @@
 pub mod blob;
 mod commit_id;
 pub mod diff;
+mod failure;
 pub mod lossless;
 pub mod names;
 mod push;
@@ -19,6 +20,8 @@ use crate::temp::PrivateDir;
 use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
 use blob::{Blob, BlobBatch};
+use failure::failure;
+pub(crate) use failure::without_credentials;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -294,7 +297,7 @@ impl Repo {
             .status()
             .context("failed to run git fetch")?;
         if !status.success() {
-            bail!("`git {}` failed ({status})", args.join(" "));
+            bail!(failure(&args, status.to_string().as_bytes()));
         }
         Ok(())
     }
@@ -394,11 +397,7 @@ impl Repo {
             .code()
             .is_some_and(|code| success.contains(&code))
         {
-            bail!(
-                "`git {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            bail!(failure(args, &output.stderr));
         }
         written.context("failed to send git its input")?;
         Ok(output.stdout)
@@ -1264,8 +1263,8 @@ impl Repo {
         let todo_path = std::path::absolute(self.git_path("GIT_AGENT_TODO")?)?;
         fs::write(&todo_path, todo)
             .with_context(|| format!("failed to write {}", todo_path.display()))?;
-        let result = TempWorktree::add(self, head)
-            .and_then(|worktree| rebase(worktree.path(), base, &todo_path));
+        let result =
+            TempWorktree::add(self, head).and_then(|worktree| rebase(&worktree, base, &todo_path));
         let _ = fs::remove_file(&todo_path);
         result
     }
@@ -1658,39 +1657,32 @@ fn refuse_todo_lines_tidy_doesnt_write(todo: &str) -> Result<()> {
     }
 }
 
-/// Runs the interactive rebase of the worktree at `dir` with `todo_path` as
-/// its list, and returns the new HEAD. A rebase that fails, or stops before the end of the list,
-/// is aborted.
-fn rebase(dir: &Path, base: Option<&str>, todo_path: &Path) -> Result<String> {
-    let output = rebase_command(dir, base, todo_path)
+/// Runs the interactive rebase in `worktree` with `todo_path` as its list, and returns the new
+/// HEAD. Each git command it runs is the worktree's, without hooks and without the variables that
+/// tie git-agent to the user's repository, such as `GIT_DIR`, so that the rebase stays in the
+/// worktree. A rebase that fails, or stops before the end of the list, is aborted.
+fn rebase(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Result<String> {
+    let output = rebase_command(worktree, base, todo_path)
         .output()
         .context("failed to run git rebase")?;
     if !output.status.success() {
-        abort_rebase(dir);
+        abort_rebase(worktree);
         return Err(rebase_failure(&output));
     }
-    if rebase_in_progress(dir)? {
-        abort_rebase(dir);
+    if rebase_in_progress(worktree)? {
+        abort_rebase(worktree);
         bail!("`git rebase` stopped before the end of git-agent's list");
     }
-    let head = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .context("failed to run git rev-parse")?;
-    Ok(String::from_utf8_lossy(&head.stdout).trim().to_owned())
+    worktree.head()
 }
 
-/// The `git rebase -i` of the worktree at `dir` onto `base`, or from the first commit, with the
+/// The `git rebase -i` in `worktree` onto `base`, or from the first commit, with the
 /// list at `todo_path` in place of the one git writes. It reads the list with `#` for comments and
 /// keeps the messages of the commits it makes again as they are stored
 /// (`commit.cleanup=verbatim`), which is safe since [`Repo::rewrite`] lets no line through that
 /// asks git for a message.
-fn rebase_command(dir: &Path, base: Option<&str>, todo_path: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.current_dir(dir).args([
-        "-c",
-        NO_HOOKS,
+fn rebase_command(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Command {
+    let mut command = worktree.git_in_foreground(&[
         "-c",
         "rebase.updateRefs=false",
         "-c",
@@ -1702,11 +1694,8 @@ fn rebase_command(dir: &Path, base: Option<&str>, todo_path: &Path) -> Command {
         "rebase",
         "--interactive",
         "--empty=keep",
+        base.unwrap_or("--root"),
     ]);
-    match base {
-        Some(base) => command.arg(base),
-        None => command.arg("--root"),
-    };
     // The "editor" puts git-agent's list in place of the one git wrote.
     let editor = format!("cp {}", shell_quote(&todo_path.to_string_lossy()));
     command
@@ -1715,12 +1704,9 @@ fn rebase_command(dir: &Path, base: Option<&str>, todo_path: &Path) -> Command {
     command
 }
 
-/// Ends the rebase in progress in the worktree at `dir`, if there is one, as it was before.
-fn abort_rebase(dir: &Path) {
-    let _ = Command::new("git")
-        .current_dir(dir)
-        .args(["rebase", "--abort"])
-        .output();
+/// Ends the rebase in progress in `worktree`, if there is one, as it was before.
+fn abort_rebase(worktree: &TempWorktree) {
+    let _ = worktree.git_in_foreground(&["rebase", "--abort"]).output();
 }
 
 /// Why the rebase whose `output` this is failed: the conflicts it ran into, or git's error.
@@ -1742,22 +1728,10 @@ fn rebase_failure(output: &std::process::Output) -> anyhow::Error {
     }
 }
 
-/// Whether a rebase is still in progress in the worktree at `dir`, as one is after a line that
-/// stops it, though git exits as if it had finished.
-fn rebase_in_progress(dir: &Path) -> Result<bool> {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "--git-path", "rebase-merge"])
-        .output()
-        .context("failed to run git rev-parse")?;
-    if !output.status.success() {
-        bail!(
-            "git couldn't tell whether the rebase finished: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let path = String::from_utf8_lossy(&output.stdout);
-    Ok(dir.join(path.trim_end_matches(['\n', '\r'])).exists())
+/// Whether a rebase is still in progress in `worktree`, as one is after a line that stops it,
+/// though git exits as if it had finished.
+fn rebase_in_progress(worktree: &TempWorktree) -> Result<bool> {
+    Ok(worktree.git_path("rebase-merge")?.exists())
 }
 
 /// The start of the rebase todo line that gives the commit just made a new message from a file.
@@ -2116,15 +2090,6 @@ fn spawned(mut command: Command, input: Option<&[u8]>) -> Result<std::process::C
         .context("failed to run git; is it installed?")
 }
 
-/// What git with `args` failing says, with what it `said` on stderr.
-fn failure(args: &[&str], said: &[u8]) -> String {
-    format!(
-        "`git {}` failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(said).trim()
-    )
-}
-
 /// The `outcome` of a read of git's output, unless git `failed`: then git's failure, with the
 /// read's error under it.
 fn settled<T>(outcome: Result<T>, failed: Option<String>) -> Result<T> {
@@ -2141,11 +2106,7 @@ fn stdout_of(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
         .output()
         .context("failed to run git; is it installed?")?;
     if !output.status.success() {
-        bail!(
-            "`git {}` failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        bail!(failure(args, &output.stderr));
     }
     Ok(output.stdout)
 }
@@ -2219,6 +2180,30 @@ pub mod test_support {
     pub use super::tips::test_support::tips_of;
     use super::*;
     use tempfile::TempDir;
+
+    /// The variables `command` leaves out of what it inherits, by name, sorted.
+    pub fn removed_variables(command: &Command) -> Vec<String> {
+        let mut removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        removed.sort();
+        removed
+    }
+
+    /// Checks that `command` runs in `worktree` without the variables that say where the user's
+    /// repository is, and with the settings given to git as `git -c` gives them.
+    pub fn assert_runs_apart_in(worktree: &TempWorktree, command: &Command) {
+        let removed = removed_variables(command);
+        for variable in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+            assert!(removed.iter().any(|known| known == variable), "{variable}");
+        }
+        for kept in ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"] {
+            assert!(!removed.iter().any(|known| known == kept), "{kept}");
+        }
+        assert_eq!(command.get_current_dir(), Some(worktree.path()));
+    }
 
     /// The short hash of the commit HEAD is at in `dir`.
     pub fn short_head(dir: &Path) -> String {
@@ -3865,15 +3850,9 @@ mod tests {
     fn runs_git_without_the_settings_that_change_what_a_pathspec_means() {
         let (_dir, repo) = setup();
         let command = repo.command(&["status"]);
-        let mut removed: Vec<&std::ffi::OsStr> = command
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| name)
-            .collect();
-        removed.sort();
-        let mut expected = PATHSPEC_SETTINGS.map(std::ffi::OsStr::new);
+        let mut expected = PATHSPEC_SETTINGS.map(str::to_owned);
         expected.sort();
-        assert_eq!(removed, expected);
+        assert_eq!(test_support::removed_variables(&command), expected);
     }
 
     /// Output whose marks didn't come out as written, as with a log encoding such as UTF-16,
@@ -4322,11 +4301,108 @@ mod tests {
         let todo = dir.join(".git/stopping-todo");
         fs::write(&todo, format!("pick {first} a\nbreak\npick {head} b\n")).unwrap();
 
-        let error = rebase(dir, Some(&base), &todo).unwrap_err().to_string();
+        let worktree = TempWorktree::add(&repo, &head).unwrap();
+
+        let error = rebase(&worktree, Some(&base), &todo)
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("stopped before the end"), "{error}");
-        assert!(!rebase_in_progress(dir).unwrap());
+        assert!(!rebase_in_progress(&worktree).unwrap());
+        assert_eq!(worktree.head().unwrap(), head);
         assert_eq!(repo.resolve("HEAD").unwrap().unwrap(), head);
+    }
+
+    /// The rebase's git runs in its checkout without hooks, whatever `GIT_DIR`, `GIT_WORK_TREE` and
+    /// `GIT_INDEX_FILE` say, and with the settings the user gave as `git -c`.
+    #[test]
+    fn rebases_without_the_variables_of_the_users_repository() {
+        let (dir, repo) = isolated_repo();
+        let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
+        let command = rebase_command(&worktree, None, &dir.path().join("todo"));
+        test_support::assert_runs_apart_in(&worktree, &command);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[..2], ["-c", NO_HOOKS]);
+        assert_eq!(args.last().unwrap().to_str(), Some("--root"));
+    }
+
+    const REWRITE_HELPER: &str = "GIT_AGENT_TEST_REWRITE_HELPER";
+
+    /// The run of `rewrites_in_its_worktree_with_git_dir_and_work_tree_set`, in a process that has
+    /// `GIT_DIR` and `GIT_WORK_TREE` set. Does nothing without its variable, which names the
+    /// repository.
+    #[test]
+    #[ignore = "run by rewrites_in_its_worktree_with_git_dir_and_work_tree_set"]
+    fn rewrite_helper() {
+        let Some(dir) = std::env::var_os(REWRITE_HELPER) else {
+            return;
+        };
+        let repo = Repo::open(PathBuf::from(dir)).unwrap();
+        let head = repo.resolve("HEAD").unwrap().unwrap();
+        let first = repo.resolve("HEAD~1").unwrap().unwrap();
+        let base = repo.resolve("HEAD~2").unwrap().unwrap();
+        let todo = format!("pick {first} one\nfixup {head} two\n");
+        let rewritten = repo.rewrite(&head, Some(&base), &todo).unwrap();
+        assert_ne!(rewritten, head);
+
+        let worktree = TempWorktree::add(&repo, &head).unwrap();
+        let stopping = worktree.folder().join("stopping-todo");
+        fs::write(&stopping, format!("pick {first} a\nbreak\npick {head} b\n")).unwrap();
+        let error = rebase(&worktree, Some(&base), &stopping).unwrap_err();
+        assert!(
+            error.to_string().contains("stopped before the end"),
+            "{error}"
+        );
+        assert!(!rebase_in_progress(&worktree).unwrap());
+        assert_eq!(worktree.head().unwrap(), head);
+    }
+
+    /// `git --git-dir=… --work-tree=… agent tidy`, as a bare repository of dotfiles is used, runs
+    /// git-agent with `GIT_DIR` and `GIT_WORK_TREE` set. The rewrite runs in the temporary
+    /// worktree whatever they say, and a rebase that stops is ended there. A setting given as
+    /// `git -c` gives it reaches the rebase: here the repository signs its commits with a program
+    /// that always fails, and the process turns signing off. The variables only reach the code
+    /// through the process, so this runs `rewrite_helper` in a copy of the test binary, which
+    /// Gatekeeper on macOS can stall at its start; CI runs it on Linux.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "starts a copy of the test binary, which Gatekeeper on macOS can stall"
+    )]
+    fn rewrites_in_its_worktree_with_git_dir_and_work_tree_set() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        for file in ["a.rs", "b.rs"] {
+            fs::write(dir.join(file), "// a file\n").unwrap();
+            run(dir, &["add", file]);
+            run(dir, &["commit", "-q", "-m", &format!("add {file}")]);
+        }
+        run(dir, &["config", "commit.gpgsign", "true"]);
+        run(dir, &["config", "gpg.program", "false"]);
+        let tip = repo.resolve("HEAD").unwrap().unwrap();
+        let status = run(dir, &["status", "--porcelain"]);
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "git::tests::rewrite_helper",
+            ])
+            .env(REWRITE_HELPER, dir)
+            .env("GIT_DIR", dir.join(".git"))
+            .env("GIT_WORK_TREE", dir)
+            .env("GIT_CONFIG_PARAMETERS", "'commit.gpgsign=false'")
+            .output()
+            .unwrap();
+
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}\n{errors}");
+        assert!(text.contains("1 passed"), "{text}");
+        assert_eq!(repo.resolve("HEAD").unwrap().unwrap(), tip);
+        assert_eq!(run(dir, &["status", "--porcelain"]), status);
+        assert!(!repo.git_path("rebase-merge").unwrap().exists());
     }
 
     /// The rebase keeps every line of the messages it re-creates or rewords, whatever

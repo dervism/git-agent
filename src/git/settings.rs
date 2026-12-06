@@ -1,7 +1,7 @@
 //! git's settings, read as git reads them: the value of one, every value of one, or the values of
 //! a few in the order git reads them, and a value read as git reads a boolean.
 
-use super::Repo;
+use super::{Repo, failure};
 use anyhow::{Context, Result, bail};
 
 impl Repo {
@@ -48,11 +48,7 @@ impl Repo {
                     .collect(),
             )),
             Some(1) => Ok(None),
-            _ => bail!(
-                "`git {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            _ => bail!(failure(&args, &output.stderr)),
         }
     }
 }

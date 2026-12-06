@@ -560,13 +560,10 @@ async fn new_branch(args: &BranchArgs, overrides: &Overrides) -> Result<()> {
         );
         Work::Changes(&changes)
     } else if let Some(reference) = branch::issue_reference(description) {
-        let mut found = github::issue(repo.workdir(), &reference)?;
+        let (found, findings) = redacted_issue(github::issue(repo.workdir(), &reference)?);
         ui::info(format!("🔍 {}", found.summary()));
-        let place = Place::text(format!("issue #{}", found.number));
-        let redacted = redact::text(&found.body, &place);
-        found.body = redacted.text;
         report_secrets(
-            &redacted.findings,
+            &findings,
             "They are in the issue on GitHub. If they are real, revoke them.",
         );
         issue = found;
@@ -652,6 +649,46 @@ async fn new_branch(args: &BranchArgs, overrides: &Overrides) -> Result<()> {
          branch is ready.",
     ));
     Ok(())
+}
+
+/// The `gh` command that creates `pull_request` with the description saved at `body_file`, for
+/// the user to copy into a shell: every value in it quoted, the branch it comes from, the draft
+/// flag and the user's own arguments included.
+fn create_command(pull_request: &github::PullRequest, body_file: &Path) -> String {
+    let draft = if pull_request.draft { " --draft" } else { "" };
+    let extra: String = pull_request
+        .extra_args
+        .iter()
+        .map(|arg| format!(" {}", git::shell_quote(arg)))
+        .collect();
+    format!(
+        "gh pr create --base {} --head {} --title {} --body-file {}{draft}{extra}",
+        git::shell_quote(pull_request.base),
+        git::shell_quote(pull_request.head),
+        git::shell_quote(pull_request.title),
+        git::shell_quote(&body_file.to_string_lossy())
+    )
+}
+
+/// `issue` with every secret in its title, labels and body replaced before it goes to the model,
+/// and what was found, each named by the part of the issue it is in.
+fn redacted_issue(mut issue: github::Issue) -> (github::Issue, Vec<Finding>) {
+    let number = issue.number;
+    let mut findings = Vec::new();
+    let mut redact = |text: &mut String, part: String| {
+        let redacted = redact::text(text, &Place::text(part));
+        *text = redacted.text;
+        findings.extend(redacted.findings);
+    };
+    redact(&mut issue.title, format!("the title of issue #{number}"));
+    for label in &mut issue.labels {
+        redact(label, format!("a label of issue #{number}"));
+    }
+    redact(
+        &mut issue.body,
+        format!("the description of issue #{number}"),
+    );
+    (issue, findings)
 }
 
 /// `text`, a reply from the model or the user's edit, as a branch name git accepts.
@@ -1292,11 +1329,8 @@ fn create_pull_request(
             fs::write(&path, format!("{}\n", pull_request.body))
                 .with_context(|| format!("failed to write {}", path.display()))?;
             bail!(
-                "{err}; the description was saved, create the pull request with:\n  \
-                 gh pr create --base {} --title {} --body-file {}",
-                pull_request.base,
-                git::shell_quote(pull_request.title),
-                path.display()
+                "{err}; the description was saved, create the pull request with:\n  {}",
+                create_command(pull_request, &path)
             );
         }
     };
@@ -1444,6 +1478,7 @@ mod tests {
     use super::*;
     use crate::git::test_support::{isolated_repo, run};
     use crate::secrets::Scanned;
+    use crate::secrets::test_support::aws_key;
     use crate::server::test_support::FakeServer;
     use conversation::test_support::configured;
     use review::test_support::{Heard, ScriptedPerson, action_for, last_lines_of_help};
@@ -1684,6 +1719,69 @@ mod tests {
             matches!(&heard[1], Heard::Error(err) if err.contains("the server went away")),
             "{heard:?}"
         );
+    }
+
+    /// The command to copy after a failed `gh pr create` quotes the base, the title and the path,
+    /// so that a shell takes each as one word and runs nothing it holds.
+    #[test]
+    fn quotes_every_value_of_the_command_to_create_the_pull_request() {
+        let extra = ["--label".to_owned(), "bug fix".to_owned()];
+        let mut pull_request = github::PullRequest {
+            title: "feat: it's done",
+            body: "",
+            base: "main;touch${IFS}x",
+            head: "feature/it's",
+            draft: false,
+            extra_args: &[],
+        };
+        let body_file = Path::new("/repo dir/.git/GIT_AGENT_PR.md");
+        assert_eq!(
+            create_command(&pull_request, body_file),
+            "gh pr create --base 'main;touch${IFS}x' --head 'feature/it'\\''s' \
+             --title 'feat: it'\\''s done' --body-file '/repo dir/.git/GIT_AGENT_PR.md'"
+        );
+        pull_request.draft = true;
+        pull_request.extra_args = &extra;
+        let command = create_command(&pull_request, body_file);
+        assert!(
+            command.ends_with("GIT_AGENT_PR.md' --draft '--label' 'bug fix'"),
+            "{command}"
+        );
+    }
+
+    /// An issue's title, labels and body reach the model only with their secrets replaced.
+    #[test]
+    fn replaces_the_secrets_in_an_issues_title_labels_and_body() {
+        let key = aws_key();
+        let issue = github::Issue {
+            number: 7,
+            title: format!("Rotate {key} now"),
+            body: format!("The key\n{key}\nleaked.\n"),
+            labels: vec!["bug".to_owned(), format!("key {key}")],
+        };
+
+        let (issue, findings) = redacted_issue(issue);
+
+        let parts = [&issue.title, &issue.body].into_iter().chain(&issue.labels);
+        for part in parts {
+            assert!(!part.contains(&key), "{part}");
+        }
+        assert_eq!(issue.labels[0], "bug");
+        assert!(issue.title.starts_with("Rotate ") && issue.body.ends_with("leaked.\n"));
+        assert!(!issue.summary().contains(&key), "{}", issue.summary());
+        let places: Vec<String> = findings
+            .iter()
+            .map(|found| found.place.to_string())
+            .collect();
+        assert_eq!(
+            places,
+            [
+                "the title of issue #7",
+                "a label of issue #7",
+                "the description of issue #7"
+            ]
+        );
+        assert_eq!(issue.number, 7);
     }
 
     #[test]

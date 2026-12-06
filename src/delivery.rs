@@ -1,7 +1,9 @@
 //! Committing and pushing: the steps that record and publish what the user accepted.
 
 use crate::config::OnSecrets;
-use crate::git::{CommitId, CommitMade, Destination, MovedRef, Repo, Scope, Tips};
+use crate::git::{
+    CommitId, CommitMade, Destination, MovedRef, Repo, Scope, Tips, without_credentials,
+};
 use crate::secrets::{self, Checks, CommitsMade, NextCommit, Scanned, Wording};
 use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
@@ -351,7 +353,11 @@ pub fn push(repo: &Repo, ask: bool, checks: &Checks) -> Result<bool> {
 /// Makes the branch just pushed to `destination` for the first time track it. The push has gone
 /// by then, so a failure is only a warning.
 fn track(repo: &Repo, destination: &Destination) {
-    let tracked = format!("{}/{}", destination.remote, destination.branch);
+    let tracked = format!(
+        "{}/{}",
+        without_credentials(&destination.remote),
+        destination.branch
+    );
     match repo.set_upstream(destination) {
         Ok(()) => ui::info(format!(
             "Branch {} set up to track {tracked}.",

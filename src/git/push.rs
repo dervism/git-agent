@@ -2,8 +2,8 @@
 //! already, the commits that came in from its upstream, and a push that sends one checked commit
 //! there and nothing else.
 
-use super::Repo;
 use super::settings::git_bool;
+use super::{Repo, without_credentials};
 use crate::safe_text::one_line;
 use crate::ui;
 use anyhow::{Context, Result, bail};
@@ -451,6 +451,7 @@ fn branch_pushed(
     upstream: &Upstream,
 ) -> Result<String> {
     let to_upstream = remote == upstream.remote;
+    let remote = without_credentials(remote);
     match default {
         PushDefault::Nothing => bail!(
             "push.default is nothing, so git pushes a branch only when told which; push it with \
@@ -461,7 +462,7 @@ fn branch_pushed(
         PushDefault::Upstream => bail!(
             "push.default is upstream, but {local} would go to {remote}, and its upstream is on \
              {}; push it with `git push {remote} {local}`",
-            upstream.remote
+            without_credentials(&upstream.remote)
         ),
         PushDefault::Simple if !to_upstream || upstream.branch == local => Ok(local.to_owned()),
         PushDefault::Simple => bail!(
@@ -747,6 +748,50 @@ mod tests {
         assert_eq!(pushed(upstream, "origin", &other), Some("other".to_owned()));
         assert_eq!(pushed(upstream, "fork", &other), None);
         assert_eq!(pushed(PushDefault::Nothing, "origin", &same), None);
+    }
+
+    /// A remote given as a URL with a user name and password, as `git push -u <url>` leaves it, is
+    /// named without them in the advice of each `push.default`, and in git's failures to fetch
+    /// from it, list its branches or find its URLs; a bare push still goes by the whole URL.
+    #[test]
+    fn names_a_remote_url_without_its_credentials() {
+        let password = ["pass", "word", "-", "4096"].concat();
+        let url = ["https://someone:", &password, "@127.0.0.1:9/x.git"].concat();
+        let on_url = Upstream {
+            remote: url.clone(),
+            branch: "other".to_owned(),
+        };
+        let on_origin = Upstream {
+            remote: "origin".to_owned(),
+            ..on_url.clone()
+        };
+        let advice = [
+            branch_pushed(PushDefault::Nothing, "feature", &url, &on_url),
+            branch_pushed(PushDefault::Upstream, "feature", "origin", &on_url),
+            branch_pushed(PushDefault::Upstream, "feature", &url, &on_origin),
+            branch_pushed(PushDefault::Simple, "feature", &url, &on_url),
+        ];
+        for said in advice {
+            let said = said.unwrap_err().to_string();
+            assert!(said.contains("https://127.0.0.1:9/x.git"), "{said}");
+            assert!(!said.contains(&password), "{said}");
+        }
+        assert_eq!(
+            branch_pushed(PushDefault::Upstream, "feature", &url, &on_url).unwrap(),
+            "other"
+        );
+
+        let (_dir, repo) = isolated_repo();
+        let failures = [
+            repo.fetch_from(&url, &[], &[]).map(drop),
+            repo.tips_at(&url).map(drop),
+            repo.urls(&url, true).map(drop),
+        ];
+        for failure in failures {
+            let said = format!("{:#}", failure.unwrap_err());
+            assert!(said.contains("127.0.0.1:9/x.git"), "{said}");
+            assert!(!said.contains(&password), "{said}");
+        }
     }
 
     /// `push.default` is read as git reads it, `tracking` being `upstream`, and a value git

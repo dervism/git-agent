@@ -136,6 +136,8 @@ const PUBLISHED_DIFF: [&str; 10] = [
 mod tests {
     use super::*;
     use crate::git::LogLine;
+    #[cfg(unix)]
+    use crate::git::test_support::hook;
     use crate::git::test_support::{isolated_repo, run};
     use std::io;
 
@@ -161,5 +163,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(count, 1);
+    }
+
+    /// What `git commit --all` would commit is staged in a private copy of the index with the
+    /// user's hooks off: a hook that watches the index sees only the real one, which stays as it
+    /// was.
+    #[cfg(unix)]
+    #[test]
+    fn stages_what_a_commit_with_all_holds_without_the_users_hooks() {
+        let (dir, repo) = isolated_repo();
+        let script = "printf '%s\\n' \"${GIT_INDEX_FILE:-index}\" >> .git/indexes-seen\n";
+        hook(dir.path(), "post-index-change", script);
+        fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
+
+        let diff = repo
+            .changes_to_publish(Scope::Tracked, |diff| {
+                let mut text = String::new();
+                diff.read_to_string(&mut text)?;
+                Ok(text)
+            })
+            .unwrap();
+        let staged = run(dir.path(), &["diff", "--cached", "--name-only"]);
+        run(dir.path(), &["add", "lib.rs"]);
+
+        assert!(diff.contains("+fn b() {}"), "{diff}");
+        assert_eq!(staged, "");
+        let seen = fs::read_to_string(dir.path().join(".git/indexes-seen")).unwrap();
+        assert!(!seen.is_empty(), "the hook never ran");
+        assert!(seen.lines().all(|index| index == "index"), "{seen}");
     }
 }

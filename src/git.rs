@@ -14,6 +14,7 @@ pub mod lossless;
 pub mod names;
 mod published;
 mod push;
+mod remote;
 mod rewrite;
 mod run;
 mod settings;
@@ -26,11 +27,11 @@ pub use diff::{Changes, Scope};
 pub use editor::edit_file;
 pub use index::IndexEntry;
 pub use log::{Commit, CommitPatch, LogLine, LogMarks, MarkedLog, Summary, UNREADABLE_LOG};
-pub use push::Destination;
+pub use remote::Destination;
 pub use rewrite::amend_message_line;
 pub use tips::{CommitMade, MovedRef, Tips};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use failure::failure;
 pub(crate) use failure::without_credentials;
 use std::collections::hash_map::RandomState;
@@ -151,81 +152,10 @@ impl Repo {
         }
     }
 
-    /// Fetches `refspecs` from `remote`, all its branches by its own refspec when there are none,
-    /// with `options`, through the terminal, so that git can show errors and ask for
-    /// credentials.
-    fn fetch_from(&self, remote: &str, options: &[&str], refspecs: &[&str]) -> Result<()> {
-        let args = [
-            &["fetch", "--quiet"][..],
-            options,
-            &["--", remote],
-            refspecs,
-        ]
-        .concat();
-        let status = self
-            .command(&args)
-            .status()
-            .context("failed to run git fetch")?;
-        if !status.success() {
-            bail!(failure(&args, status.to_string().as_bytes()));
-        }
-        Ok(())
-    }
-
     /// The top directory of the work tree.
     pub fn toplevel(&self) -> Result<PathBuf> {
         let top = self.git(&["rev-parse", "--show-toplevel"])?;
         Ok(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
-    }
-
-    pub fn has_remotes(&self) -> Result<bool> {
-        Ok(!self.git(&["remote"])?.trim().is_empty())
-    }
-
-    /// The branch new branches most likely start from: the remote's default
-    /// branch (e.g. `origin/main`), else `main` or `master`.
-    pub fn default_base(&self) -> Result<String> {
-        let remote = self.remote().or_else(|_| self.push_remote()).ok();
-        let mut candidates = Vec::new();
-        if let Some(remote) = &remote {
-            let head = format!("refs/remotes/{remote}/HEAD");
-            if let Ok(name) = self.git(&["symbolic-ref", "--quiet", "--short", &head]) {
-                return Ok(name.trim().to_owned());
-            }
-            candidates.extend([format!("{remote}/main"), format!("{remote}/master")]);
-        }
-        candidates.extend(["main".to_owned(), "master".to_owned()]);
-        candidates
-            .into_iter()
-            .find(|candidate| self.resolve(candidate).is_ok_and(|hash| hash.is_some()))
-            .context("could not tell which branch to compare with; name it with --base")
-    }
-
-    /// The remote the current branch pulls from, else the one it would push to.
-    pub fn remote(&self) -> Result<String> {
-        let branch = self.current_branch()?;
-        match self.git(&["config", &format!("branch.{branch}.remote")]) {
-            Ok(remote) if remote.trim() != "." => Ok(remote.trim().to_owned()),
-            _ => self.push_remote(),
-        }
-    }
-
-    /// Fetches `branch` from `remote` and returns its remote-tracking ref, e.g.
-    /// `origin/main`, so HEAD can be compared with the remote's latest version.
-    pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<String> {
-        let tracking = format!("{remote}/{branch}");
-        let refspec = format!("+refs/heads/{branch}:refs/remotes/{tracking}");
-        self.fetch_from(remote, &[], &[&refspec])?;
-        Ok(tracking)
-    }
-
-    /// Whether the current branch has no upstream, or commits its upstream lacks.
-    pub fn has_unpushed_commits(&self) -> Result<bool> {
-        if !self.has_upstream() {
-            return Ok(true);
-        }
-        let ahead = self.git(&["rev-list", "--max-count=1", "@{upstream}..HEAD"])?;
-        Ok(!ahead.trim().is_empty())
     }
 
     pub fn workdir(&self) -> &Path {
@@ -604,6 +534,53 @@ pub mod test_support {
         run(dir, &["add", "--all"]);
         run(dir, &["commit", "-q", "-m", "add the file"]);
         fs::write(dir.join("Kjøre.txt"), "to\n").unwrap();
+    }
+
+    /// An empty bare repository, to push to.
+    pub fn bare() -> TempDir {
+        let remote = TempDir::new().unwrap();
+        run(
+            remote.path(),
+            &["init", "--bare", "-q", "--initial-branch", "main"],
+        );
+        remote
+    }
+
+    pub fn path(remote: &TempDir) -> &str {
+        remote.path().to_str().unwrap()
+    }
+
+    /// A repository with `origin` as a bare repository that holds nothing yet, so that the
+    /// branch has no upstream to push to.
+    pub fn with_an_empty_remote() -> (TempDir, Repo, TempDir) {
+        let (dir, repo) = isolated_repo();
+        let remote = bare();
+        run(dir.path(), &["remote", "add", "origin", path(&remote)]);
+        (dir, repo, remote)
+    }
+
+    pub fn head(repo: &Repo) -> String {
+        repo.head_commit().unwrap().unwrap()
+    }
+
+    pub fn commit(dir: &Path, repo: &Repo, content: &str, subject: &str) -> String {
+        fs::write(dir.join("lib.rs"), content).unwrap();
+        repo.commit(subject, Scope::Tracked, &[], &[]).unwrap();
+        head(repo)
+    }
+
+    /// A repository whose last commit moves its submodule to a commit the submodule's remote
+    /// lacks, with `origin` to push to.
+    pub fn with_a_submodule_commit_not_pushed() -> (TempDir, Repo, TempDir, TempDir) {
+        let (dir, repo, library, _moved) = with_submodule();
+        let remote = add_remote(&repo);
+        let checkout = dir.path().join("library");
+        isolate(&checkout);
+        run(&checkout, &["commit", "-q", "--allow-empty", "-m", "three"]);
+        run(dir.path(), &["add", "library"]);
+        repo.commit("chore: move the library", Scope::Staged, &[], &[])
+            .unwrap();
+        (dir, repo, library, remote)
     }
 }
 

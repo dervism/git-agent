@@ -119,6 +119,8 @@ The steps the features share:
 | `secrets/redact.rs` | Finds secrets in text before it goes to a model, and replaces them with `[REDACTED]`. |
 | `secrets/redact/diff_scan.rs` | Scans a diff a line at a time, following each side of a hunk. |
 | `secrets/redact/key_block.rs` | A private key's block, followed from line to line. |
+| `secrets/redact/line_scan.rs` | Scans plain text a line at a time: a line read once for every side that takes it, a private key's block across lines, and a line too long to scan whole, in windows. |
+| `secrets/redact/rules.rs` | The rules that find secrets on a line, and the checks that tell a secret from a placeholder, code or a package's name. |
 | `secrets/publication.rs` | Reads what a commit or a push publishes for secrets, as git streams it. |
 | `secrets/contents.rs` | Reads the whole content of files a diff shows only as binary. |
 | `secrets/lines.rs` | Text read a line at a time in bounded memory, a long line in windows that overlap. |

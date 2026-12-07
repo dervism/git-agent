@@ -2,7 +2,8 @@
 //! side of a hunk, the result and every parent, followed as a text of its own.
 
 use super::key_block::{KeyBlock, KeyBlockFacts, LongLineFacts, LongLineScan, Taken};
-use super::{Redacted, ScannedLine, Secret, Windows};
+use super::line_scan::{ScannedLine, Windows};
+use super::{Redacted, Secret};
 use crate::git::diff::is_file_header;
 use crate::git::names;
 use crate::secrets::finding::{Change, Finding, Place};

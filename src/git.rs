@@ -25,6 +25,7 @@ pub(crate) use failure::without_credentials;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1258,8 +1259,10 @@ impl Repo {
     /// if `base` is `None`) as the `git rebase -i` list `todo` says, and
     /// returns the new tip. The rebase runs in a temporary worktree without
     /// hooks, so this repository's work tree, index and branches are left alone.
+    /// A `todo` that folds commits is refused on a git older than
+    /// [`FOLDS_KEEP_MESSAGES`].
     pub fn rewrite(&self, head: &str, base: Option<&str>, todo: &str) -> Result<String> {
-        refuse_todo_lines_tidy_doesnt_write(todo)?;
+        refuse_todo(todo, || self.git(&["version"]))?;
         let todo_path = std::path::absolute(self.git_path("GIT_AGENT_TODO")?)?;
         fs::write(&todo_path, todo)
             .with_context(|| format!("failed to write {}", todo_path.display()))?;
@@ -1267,6 +1270,13 @@ impl Repo {
             TempWorktree::add(self, head).and_then(|worktree| rebase(&worktree, base, &todo_path));
         let _ = fs::remove_file(&todo_path);
         result
+    }
+
+    /// Fails unless this git keeps a folded commit's message as it is
+    /// ([`FOLDS_KEEP_MESSAGES`]), so that tidy can refuse before it reads any
+    /// commit for the model.
+    pub fn refuse_a_git_too_old_to_fold(&self) -> Result<()> {
+        refuse_folds_on(&self.git(&["version"])?)
     }
 
     /// Moves the current branch, or a detached HEAD, from `old` to `new`,
@@ -1654,6 +1664,87 @@ fn refuse_todo_lines_tidy_doesnt_write(todo: &str) -> Result<()> {
     match foreign {
         Some(line) => bail!("git-agent won't rebase with the todo line {line:?}"),
         None => Ok(()),
+    }
+}
+
+/// Fails on a `todo` git-agent won't rebase with: one with a line tidy doesn't write, or one that
+/// folds commits on a git whose folds change messages. `version` gives what `git version` prints,
+/// and is asked only for a todo whose lines pass and that folds.
+fn refuse_todo(todo: &str, version: impl FnOnce() -> Result<String>) -> Result<()> {
+    refuse_todo_lines_tidy_doesnt_write(todo)?;
+    if folds(todo) {
+        refuse_folds_on(&version()?)?;
+    }
+    Ok(())
+}
+
+/// The oldest git whose folds keep the message of the commit they fold into as it is stored.
+/// Before 2.31, the last `fixup` of a fold commits with `--cleanup=strip`, whatever
+/// `commit.cleanup` says, and drops the message's `#` lines.
+const FOLDS_KEEP_MESSAGES: GitVersion = GitVersion {
+    major: 2,
+    minor: 31,
+};
+
+/// A git release by its first two numbers, which are all git-agent compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct GitVersion {
+    major: u32,
+    minor: u32,
+}
+
+impl GitVersion {
+    /// The release in what `git version` printed, such as `git version 2.31.8` or
+    /// `git version 2.54.0 (Apple Git-157)`, or `None` when it names none.
+    fn parse(printed: &str) -> Option<Self> {
+        let release = printed.trim().strip_prefix("git version ")?;
+        let mut numbers = release.split_whitespace().next()?.split('.');
+        let major = release_number(numbers.next()?)?;
+        let minor = release_number(numbers.next()?)?;
+        Some(Self { major, minor })
+    }
+}
+
+impl fmt::Display for GitVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// A number of a release, in digits only.
+fn release_number(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The commands of a rebase's todo that fold a commit into the one before it.
+const FOLD_COMMANDS: [&str; 4] = ["fixup", "f", "squash", "s"];
+
+/// Whether `todo` folds a commit into the one before it, by any of [`FOLD_COMMANDS`].
+fn folds(todo: &str) -> bool {
+    todo.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|command| FOLD_COMMANDS.contains(&command))
+    })
+}
+
+/// Fails unless `printed`, what `git version` printed, names a git whose folds keep messages
+/// whole ([`FOLDS_KEEP_MESSAGES`]).
+fn refuse_folds_on(printed: &str) -> Result<()> {
+    let shown = printed.trim();
+    match GitVersion::parse(printed) {
+        Some(version) if version >= FOLDS_KEEP_MESSAGES => Ok(()),
+        Some(_) => bail!(
+            "git-agent tidies commits only with git {FOLDS_KEEP_MESSAGES} or newer, whose folds \
+             keep each message as it is; this is {shown}, so update git first"
+        ),
+        None => bail!(
+            "git-agent couldn't tell which git this is from {shown:?}; it tidies commits only \
+             with git {FOLDS_KEEP_MESSAGES} or newer"
+        ),
     }
 }
 
@@ -2212,6 +2303,16 @@ pub mod test_support {
             .to_owned()
     }
 
+    /// Whether the git the tests run is release `major.minor` or newer, as `git version` says.
+    pub fn git_is_at_least(major: u32, minor: u32) -> bool {
+        let output = Command::new("git").arg("version").output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let Some(release) = GitVersion::parse(&printed) else {
+            panic!("no release in {printed:?}");
+        };
+        release >= GitVersion { major, minor }
+    }
+
     /// Runs git in `dir`, panicking on failure, and returns its stdout.
     pub fn run(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -2429,8 +2530,11 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{add_remote, commit_elsewhere, hook, isolate, isolated_repo, push};
+    use super::test_support::{
+        add_remote, commit_elsewhere, git_is_at_least, hook, isolate, isolated_repo, push,
+    };
     use super::*;
+    use std::cell::Cell;
     use tempfile::TempDir;
 
     fn fields(raw: &[&str]) -> Vec<String> {
@@ -4233,6 +4337,175 @@ mod tests {
             amend_message_line(&message)
         );
         assert!(refuse_todo_lines_tidy_doesnt_write(&fine).is_ok());
+    }
+
+    /// A release is read from what `git version` prints on each platform, by its first two
+    /// numbers, and nothing else passes for one.
+    #[test]
+    fn reads_the_release_git_version_prints() {
+        let cases = [
+            ("git version 2.31.8", Some((2, 31))),
+            ("git version 2.31.8\n", Some((2, 31))),
+            ("git version 2.54.0 (Apple Git-157)", Some((2, 54))),
+            ("git version 2.44.0.windows.1", Some((2, 44))),
+            ("git version 2.30.2", Some((2, 30))),
+            ("git version 3.0", Some((3, 0))),
+            ("git version 10.1.0-rc0", Some((10, 1))),
+            ("git version 2.32.0-rc1", Some((2, 32))),
+            ("  git version 2.26.0  ", Some((2, 26))),
+            ("git version 2", None),
+            ("git version 2.", None),
+            ("git version .31", None),
+            ("git version 2.x.1", None),
+            ("git version +2.31", None),
+            ("git version 2.-31", None),
+            ("git version 99999999999.1", None),
+            ("version 2.31.8", None),
+            ("git version", None),
+            ("", None),
+        ];
+        for (printed, expected) in cases {
+            let read = GitVersion::parse(printed).map(|version| (version.major, version.minor));
+            assert_eq!(read, expected, "{printed:?}");
+        }
+    }
+
+    /// Releases compare by their major number first, so 3.0 is newer than 2.31 and 2.4 older.
+    #[test]
+    fn orders_releases_by_their_numbers() {
+        let release = |major, minor| GitVersion { major, minor };
+        assert!(release(2, 30) < FOLDS_KEEP_MESSAGES);
+        assert!(release(2, 4) < FOLDS_KEEP_MESSAGES);
+        assert!(release(1, 99) < FOLDS_KEEP_MESSAGES);
+        assert_eq!(release(2, 31), FOLDS_KEEP_MESSAGES);
+        assert_eq!(FOLDS_KEEP_MESSAGES.to_string(), "2.31");
+        assert_eq!(release(10, 0).to_string(), "10.0");
+        assert!(release(2, 32) > FOLDS_KEEP_MESSAGES);
+        assert!(release(3, 0) > FOLDS_KEEP_MESSAGES);
+    }
+
+    /// A `fixup` or `squash` line folds, by its name or its letter. A `pick` of a commit whose
+    /// subject says fixup doesn't, nor a comment, nor a word that only starts like one.
+    #[test]
+    fn tells_a_todo_that_folds() {
+        let folding = [
+            "pick a x\nfixup b y\n",
+            " fixup b y",
+            "pick a x\n\tfixup b y",
+            "f b y",
+            "squash b y",
+            "pick a x\ns b y\n",
+        ];
+        for todo in folding {
+            assert!(folds(todo), "{todo:?}");
+        }
+        let not_folding = [
+            "",
+            "pick a fixup the typo\n",
+            "# fixup b y\n",
+            "pick a x\nexec git commit --amend\n",
+            "fixups b y",
+            "sq b y",
+            "pick a x\nexec f\n",
+        ];
+        for todo in not_folding {
+            assert!(!folds(todo), "{todo:?}");
+        }
+    }
+
+    /// git 2.31 and newer fold; an older git, or one whose release can't be read, is refused
+    /// with the version it printed.
+    #[test]
+    fn refuses_to_fold_with_a_git_older_than_2_31() {
+        for printed in [
+            "git version 2.31.0",
+            "git version 2.31.8\n",
+            "git version 2.54.0 (Apple Git-157)",
+            "git version 3.0.0",
+        ] {
+            assert!(refuse_folds_on(printed).is_ok(), "{printed:?}");
+        }
+        for printed in [
+            "git version 2.30.2",
+            "git version 2.26.0",
+            "git version 1.9.5",
+        ] {
+            let error = refuse_folds_on(printed).unwrap_err().to_string();
+            assert!(
+                error.contains("2.31 or newer") && error.contains(printed),
+                "{error}"
+            );
+        }
+        for printed in ["", "git version 2", "something else\n"] {
+            let error = refuse_folds_on(printed).unwrap_err().to_string();
+            assert!(
+                error.contains("couldn't tell") && error.contains("2.31 or newer"),
+                "{error}"
+            );
+        }
+    }
+
+    /// The version is asked only for a todo whose lines pass and that folds, and an old git, an
+    /// unreadable version or a failure to ask refuses the todo.
+    #[test]
+    fn asks_for_git_s_version_only_to_fold() {
+        let asked = Cell::new(0);
+        let answer = |printed: &str| {
+            let printed = printed.to_owned();
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                Ok::<_, anyhow::Error>(printed)
+            }
+        };
+        let folding = "pick a x\nfixup b y\n";
+
+        assert!(refuse_todo("pick a x\npick b y\n", answer("git version 2.30.2")).is_ok());
+        assert!(refuse_todo("break\nfixup b y\n", answer("git version 2.54.0")).is_err());
+        assert_eq!(asked.get(), 0);
+
+        assert!(refuse_todo(folding, answer("git version 2.54.0")).is_ok());
+        assert_eq!(asked.get(), 1);
+        let old = refuse_todo(folding, answer("git version 2.30.2")).unwrap_err();
+        assert!(
+            old.to_string().contains("this is git version 2.30.2"),
+            "{old}"
+        );
+        let unread = refuse_todo(folding, answer("")).unwrap_err();
+        assert!(unread.to_string().contains("couldn't tell"), "{unread}");
+        assert_eq!(asked.get(), 3);
+
+        let failed = refuse_todo(folding, || Err(anyhow!("`git version` failed"))).unwrap_err();
+        assert!(
+            failed.to_string().contains("`git version` failed"),
+            "{failed}"
+        );
+    }
+
+    /// The tests' helper reads the release of the git they run: that release and every older one,
+    /// down to the oldest git-agent supports, and no newer one.
+    #[test]
+    fn tells_the_release_of_the_git_the_tests_run() {
+        let (_dir, repo) = isolated_repo();
+        let printed = repo.git(&["version"]).unwrap();
+        let own = GitVersion::parse(&printed).unwrap();
+        assert!(git_is_at_least(own.major, own.minor), "{printed}");
+        assert!(git_is_at_least(own.major, 0), "{printed}");
+        assert!(
+            git_is_at_least(FOLDS_KEEP_MESSAGES.major, FOLDS_KEEP_MESSAGES.minor),
+            "{printed}"
+        );
+        assert!(!git_is_at_least(own.major, own.minor + 1), "{printed}");
+        assert!(!git_is_at_least(own.major + 1, 0), "{printed}");
+    }
+
+    /// The git the tests run folds, so a rewrite with a `fixup` line still goes through it.
+    #[test]
+    fn the_git_the_tests_run_folds() {
+        let (_dir, repo) = isolated_repo();
+        let printed = repo.git(&["version"]).unwrap();
+        assert!(refuse_folds_on(&printed).is_ok(), "{printed}");
+        assert!(repo.refuse_a_git_too_old_to_fold().is_ok());
     }
 
     /// An `exec` line passes only when it is exactly the amend line of one path, so nothing can

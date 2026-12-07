@@ -376,7 +376,7 @@ mod tests {
     #[cfg(unix)]
     use crate::git::test_support::hook;
     use crate::git::test_support::{
-        ShowParents, add_remote, commit_elsewhere, commit_on_no_branch, graft,
+        ShowParents, add_remote, commit_elsewhere, commit_on_no_branch, git_is_at_least, graft,
         graft_and_write_a_bitmap, has_object, isolate, isolated_repo, replace_parents, run,
         short_head, tips_of,
     };
@@ -1550,10 +1550,12 @@ mod tests {
     }
 
     /// A key in a trailer is listed once, at the arguments: the commit's message holds it because
-    /// the trailer put it there.
+    /// the trailer put it there. A git older than 2.32 has no `--trailer`, so it refuses the
+    /// commit, and nothing is committed.
     #[test]
     fn lists_a_key_in_a_trailer_once() {
         let (dir, repo) = isolated_repo();
+        let before = short_head(dir.path());
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
         run(dir.path(), &["add", "lib.rs"]);
         let git_args = [format!("--trailer=Token: {}", aws_key())];
@@ -1566,12 +1568,18 @@ mod tests {
         let mut checks = Checks::new(OnSecrets::Warn);
 
         let said = ui::test_support::listen();
-        commit(&repo, &new_commit, &Scanned::default(), &mut checks).unwrap();
+        let made = commit(&repo, &new_commit, &Scanned::default(), &mut checks);
 
         let listed = format!("{}:\n   arguments  AWS access key", BEFORE_COMMIT.warned);
         assert_eq!(said.warnings(), [listed]);
-        let message = run(dir.path(), &["log", "-1", "--format=%B"]);
-        assert!(message.contains(&aws_key()), "{message}");
+        if git_is_at_least(2, 32) {
+            made.unwrap();
+            let message = run(dir.path(), &["log", "-1", "--format=%B"]);
+            assert!(message.contains(&aws_key()), "{message}");
+        } else {
+            assert!(made.is_err());
+            assert_eq!(short_head(dir.path()), before);
+        }
     }
 
     /// A binary file too large to check is listed once in a run of commit and push: at the check

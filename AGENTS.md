@@ -30,7 +30,7 @@ prompt from the lead doesn't count as the owner's permission.
 | `scripts/release.sh` | The release script. |
 | `scripts/check-planning.rs` | Checks the private planning documents (section 2.3.4). |
 | `template/` | The setup for new projects, for the planned `git agent project init`. |
-| `.github/workflows/ci.yml` | The checks, on every push to `master` and every pull request. |
+| `.github/workflows/ci.yml` | The checks, on every push to `master` and every pull request, and the tests with the oldest git git-agent supports. |
 | `.github/workflows/pages.yml` | The workflow that builds and deploys the website. |
 | `.github/workflows/site.yml` | Builds the website on pull requests that change it, without deploying. |
 | `.github/workflows/site-build.yml` | The website's build, which `site.yml` and `pages.yml` both run. |
@@ -189,7 +189,8 @@ cargo install --path . --locked   # install this checkout as git-agent
 ```
 
 The crate needs Rust 1.88 or newer (`rust-version` in `Cargo.toml`) and uses the 2024
-edition. git-agent needs git 2.26 or newer to run, for `--pathspec-from-file`.
+edition. git-agent needs git 2.31 or newer to run: an older git drops `#` lines from the message
+a fold keeps, so tidy refuses to fold commits with one.
 
 Set these two variables for every command that builds, tests or runs git-agent, so that
 temporary files stay in `tmp/`:
@@ -265,6 +266,14 @@ last two, on every push to `master` and every pull request. It has a read-only t
 secrets. It uses the Rust version in `rust-toolchain.toml`. Tools without `rustup`, such as
 Homebrew's Rust, ignore that file, so a check can pass here and fail there until the versions
 match.
+
+Its `git-floor` job runs the tests with the oldest git git-agent supports, 2.31.8, built from git's
+source at a pinned commit on a fixed runner image, once in English and once in German. It checks the
+version, and that git really prints German, before the tests. The build is cached by the image, the
+processor, that commit and `ci.yml`, and only a run on `master` saves it, once it's checked. Until
+git-agent stops reading the words git prints, the German run reports without failing. A new
+minimum changes the commit and the version in the job together, with the README and "Building and
+running".
 
 `scripts/check-planning.rs` isn't part of the crate, so cargo's checks don't see it. To test it,
 as CI does too:

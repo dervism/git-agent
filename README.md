@@ -15,7 +15,7 @@ explain why code looks the way it does, or what a set of commits changed.
 ## Install
 
 Because the binary is called `git-agent`, git also runs it as `git agent`. It needs git
-2.26 or newer.
+2.31 or newer.
 
 ### With Homebrew
 
@@ -157,8 +157,8 @@ message to `.git/GIT_AGENT_MSG`. You can reuse it with
 Arguments after `--` go to `git commit`, but only these, spelled exactly so, since the
 commit should hold the changes git-agent checked and the message describes: `-s`,
 `--signoff`, `--no-signoff`, `-n`, `--no-verify`, `--verify`, `-S[<keyid>]`,
-`--gpg-sign[=<keyid>]`, `--no-gpg-sign`, `--author=…`, `--date=…`, `--trailer=…`,
-`--cleanup=…`, `-q`, `-v`, `--allow-empty` and `--no-post-rewrite`. git-agent refuses
+`--gpg-sign[=<keyid>]`, `--no-gpg-sign`, `--author=…`, `--date=…`, `--trailer=…` (git 2.32 or
+newer), `--cleanup=…`, `-q`, `-v`, `--allow-empty` and `--no-post-rewrite`. git-agent refuses
 anything else, such as a path, `-a` or `--amend`, before it asks the model.
 
 ### If the program reading the output stops

@@ -71,7 +71,7 @@ pub(super) fn git_bool(value: Option<&str>) -> Option<bool> {
 
 /// `value` as git 2.50 reads a whole number in a setting, as C's `strtoimax` reads one, so that
 /// `0x` starts a hexadecimal number and `0` an octal one, then `k`, `m` or `g` for 1024 to the
-/// power of 1, 2 or 3, within an `int`. Older gits refuse the lowest `int`, and git 2.26 reads a
+/// power of 1, 2 or 3, within an `int`. Older gits refuse the lowest `int`, and git 2.31 reads a
 /// unit alone as 0.
 fn git_int(value: &str) -> Option<i32> {
     let value = value.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
@@ -174,7 +174,7 @@ mod tests {
     ];
 
     /// Whole numbers are read as git 2.50 reads them, where older gits differ too: the lowest
-    /// `int`, which they refuse, and a unit alone, which git 2.26 reads as 0.
+    /// `int`, which they refuse, and a unit alone, which git 2.31 reads as 0.
     #[test]
     fn reads_whole_numbers_as_current_git_does() {
         let cases = [

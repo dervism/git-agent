@@ -34,3 +34,75 @@ jobs:
           clippy-driver --edition 2024 --test -D warnings -o target/check-planning-lint scripts/check-planning.rs
           rustc --edition 2024 --test -o target/check-planning-tests scripts/check-planning.rs
           target/check-planning-tests
+
+  # The tests with the oldest git git-agent supports, built from git's source, in English and in
+  # German, so that nothing rests on a newer git or on the words git prints in English.
+  git-floor:
+    # A fixed image, since a newer compiler may not build an old git.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GIT_FLOOR_COMMIT: ea56f91275c1797776f10f4ac5d65671bb4f3e8b # v2.31.8
+      GIT_FLOOR_VERSION: 2.31.8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
+      # The build is kept for the image, the processor, the commit and this file, which says how
+      # it's built.
+      - id: git-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-floor
+          key: git-floor-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ env.GIT_FLOOR_COMMIT }}-${{ hashFiles('.github/workflows/ci.yml') }}
+      - if: steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: git/git
+          ref: ${{ env.GIT_FLOOR_COMMIT }}
+          path: git-source
+          persist-credentials: false
+      - name: Build git
+        if: steps.git-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gettext libcurl4-openssl-dev zlib1g-dev
+          make -C git-source -j"$(nproc)" prefix="$RUNNER_TEMP/git-floor" CFLAGS='-O2 -std=gnu17' \
+            NO_TCLTK=YesPlease NO_EXPAT=YesPlease NO_OPENSSL=YesPlease NO_PYTHON=YesPlease install
+          rm -rf git-source
+      - name: Check the git, and that it speaks German
+        run: |
+          git="$RUNNER_TEMP/git-floor/bin/git"
+          sudo locale-gen de_DE.UTF-8
+          test "$(LANGUAGE='' LC_ALL=C.UTF-8 "$git" --version)" = "git version $GIT_FLOOR_VERSION"
+          test "$(LANGUAGE='' LC_ALL=de_DE.UTF-8 "$git" --version)" = "git version $GIT_FLOOR_VERSION"
+          english=$(LANGUAGE='' LC_ALL=C.UTF-8 "$git" -C / status 2>&1 || true)
+          german=$(LANGUAGE='' LC_ALL=de_DE.UTF-8 "$git" -C / status 2>&1 || true)
+          printf '%s\n%s\n' "$english" "$german"
+          test -n "$english"
+          test -n "$german"
+          test "$english" != "$german"
+      # Only a run on master saves the build, once it's checked, so a pull request can't change
+      # what master restores.
+      - if: github.ref == 'refs/heads/master' && steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-floor
+          key: ${{ steps.git-cache.outputs.cache-primary-key }}
+      # No cargo cache: the check job's is built on ubuntu-latest, whose newer libraries a build
+      # restored here could need.
+      - run: rustup toolchain install
+      - name: Test with the oldest git, in English
+        run: |
+          export PATH="$RUNNER_TEMP/git-floor/bin:$PATH" LANGUAGE='' LC_ALL=C.UTF-8
+          test "$(git --version)" = "git version $GIT_FLOOR_VERSION"
+          cargo test --locked
+      # Reports without failing until git-agent no longer reads the words git prints.
+      - name: Test with the oldest git, in German
+        continue-on-error: true
+        run: |
+          export PATH="$RUNNER_TEMP/git-floor/bin:$PATH" LANGUAGE='' LC_ALL=de_DE.UTF-8
+          test "$(git --version)" = "git version $GIT_FLOOR_VERSION"
+          cargo test --locked

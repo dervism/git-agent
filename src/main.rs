@@ -746,6 +746,7 @@ async fn tidy_commits(args: &TidyArgs, overrides: &Overrides) -> Result<()> {
     if let Some(operation) = repo.operation_in_progress()? {
         bail!("{operation} is in progress; finish or abort it before tidying commits");
     }
+    repo.refuse_a_git_too_old_to_fold()?;
     let head = repo
         .resolve("HEAD")?
         .context("there are no commits to tidy yet")?;

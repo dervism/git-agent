@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 /// Has `git push` find what to send by walking the history, not through reachability bitmaps. It
 /// sets `pack.useBitmaps`, which git has read since bitmaps came in 2.0, rather than
-/// `push.useBitmaps`, which came in 2.38: git 2.26 to 2.37 would ignore that as a key it doesn't
+/// `push.useBitmaps`, which came in 2.38: git 2.31 to 2.37 would ignore that as a key it doesn't
 /// know.
 const NO_BITMAPS: [&str; 2] = ["-c", "pack.useBitmaps=false"];
 

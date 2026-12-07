@@ -10,14 +10,14 @@ use std::iter;
 
 impl Finding {
     /// What a later finding looks this one up by.
-    pub fn identity(&self) -> Identity<'_> {
+    fn identity(&self) -> Identity<'_> {
         self.identity_at(self.place.spot())
     }
 
     /// The identities of the findings listed before that hold this one: the same secret, of the
     /// same kind, changed the same way, in a place that holds it, as `Place::held_at` tells; and for
     /// a print of only part of a secret, on the same line too, which a finding without one never is.
-    pub fn held_by(&self) -> impl Iterator<Item = Identity<'_>> {
+    fn held_by(&self) -> impl Iterator<Item = Identity<'_>> {
         let placed = !self.print.is_partial() || self.line.is_some();
         self.place
             .held_at()
@@ -59,7 +59,7 @@ pub struct Identity<'a> {
 /// Where something is, as the rule tells places apart: a file by its path and commit, any other
 /// place whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Spot<'a> {
+enum Spot<'a> {
     File {
         path: &'a str,
         commit: Option<&'a CommitId>,
@@ -109,13 +109,13 @@ impl FileRef {
 
 impl Unchecked {
     /// What a later file looks this one up by.
-    pub fn identity(&self) -> FileIdentity<'_> {
+    fn identity(&self) -> FileIdentity<'_> {
         self.identity_at(self.place.spot())
     }
 
     /// The identities of the files listed before that hold this one: the same content in a place
     /// that holds it, as `FileRef::held_at` tells.
-    pub fn held_by(&self) -> impl Iterator<Item = FileIdentity<'_>> {
+    fn held_by(&self) -> impl Iterator<Item = FileIdentity<'_>> {
         self.place.held_at().map(|spot| self.identity_at(spot))
     }
 
@@ -171,31 +171,30 @@ mod tests {
     };
     use super::*;
 
-    /// Whether what was found before holds what is found later, by the keys a check looks them up
-    /// by.
     impl Finding {
-        pub fn holds(&self, later: &Finding) -> bool {
-            let own = self.identity();
-            later.held_by().any(|identity| identity == own)
+        /// Whether this finding, listed before, holds `later`, looked up as a check looks it up.
+        fn holds(&self, later: &Finding) -> bool {
+            Earlier::findings([self]).holds(later)
         }
     }
 
     impl Place {
-        pub fn holds(&self, later: &Place) -> bool {
+        /// Whether a finding here holds one at `later`.
+        fn holds(&self, later: &Place) -> bool {
             let own = self.spot();
             later.held_at().any(|spot| spot == own)
         }
     }
 
     impl Unchecked {
-        pub fn holds(&self, later: &Unchecked) -> bool {
-            let own = self.identity();
-            later.held_by().any(|identity| identity == own)
+        /// Whether this file, listed before, holds `later`, looked up as a check looks it up.
+        fn holds(&self, later: &Unchecked) -> bool {
+            Earlier::files([self]).holds(later)
         }
     }
 
     /// The rule as the design states it, to check the keys against.
-    pub fn rule_holds(before: &Finding, later: &Finding) -> bool {
+    fn rule_holds(before: &Finding, later: &Finding) -> bool {
         let Finding {
             place,
             line,

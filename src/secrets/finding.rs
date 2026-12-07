@@ -4,7 +4,7 @@ use super::fingerprint::Fingerprint;
 use crate::git::CommitId;
 use std::fmt;
 
-pub mod held;
+pub(super) mod held;
 
 /// A secret that was found, and replaced wherever the text goes to a model.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -175,7 +175,7 @@ impl Scanned {
     }
 }
 
-/// What the tests of the rule share.
+/// The prints, places, findings and files the tests of several modules build.
 #[cfg(test)]
 pub mod test_support {
     use super::super::fingerprint::Key;

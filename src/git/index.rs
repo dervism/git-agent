@@ -178,7 +178,7 @@ impl Repo {
 
 /// Reads `git diff --raw -z --no-renames`, split at its NULs, into entries: each is a header
 /// such as `:160000 160000 <old> <new> M`, then the path.
-pub(super) fn raw_entries(fields: &[String]) -> Result<Vec<IndexEntry>> {
+fn raw_entries(fields: &[String]) -> Result<Vec<IndexEntry>> {
     fields
         .chunks(2)
         .map(|pair| match pair {
@@ -188,7 +188,7 @@ pub(super) fn raw_entries(fields: &[String]) -> Result<Vec<IndexEntry>> {
         .collect()
 }
 
-pub(super) fn raw_entry(header: &str, path: &str) -> Result<IndexEntry> {
+fn raw_entry(header: &str, path: &str) -> Result<IndexEntry> {
     let parts: Vec<&str> = header.strip_prefix(':').unwrap_or("").split(' ').collect();
     match parts[..] {
         [_, mode, _, object, _] => Ok(IndexEntry {
@@ -202,7 +202,7 @@ pub(super) fn raw_entry(header: &str, path: &str) -> Result<IndexEntry> {
 
 /// `paths` as pathspecs that name exactly those paths from the top of the work tree,
 /// wherever git runs, for git's standard input.
-pub(super) fn top_literal_pathspecs(paths: &[String]) -> Vec<u8> {
+fn top_literal_pathspecs(paths: &[String]) -> Vec<u8> {
     let pathspecs: Vec<String> = paths
         .iter()
         .map(|path| format!(":(top,literal){path}"))

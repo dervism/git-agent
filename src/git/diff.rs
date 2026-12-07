@@ -2,8 +2,9 @@
 //! patch to apply and the paths it names. And git's diff text, cut into one part per file, without
 //! the header lines that only repeat what a file's first line says or name blobs.
 
+use super::commit_id::CommitId;
 use super::run::stream_of;
-use super::{CommitId, Repo, WHOLE_TREE, exclude_pathspecs, lossless, names, with_revisions};
+use super::{Repo, WHOLE_TREE, exclude_pathspecs, lossless, names, with_revisions};
 use anyhow::Result;
 use std::collections::HashSet;
 

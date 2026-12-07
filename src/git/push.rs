@@ -2,9 +2,9 @@
 //! that sends one checked commit where `git push` would send the branch and nothing else, and the
 //! upstream a first push sets.
 
-use super::Repo;
 use super::commit_id::object_hash;
 use super::remote::Destination;
+use super::{Repo, without_grafts};
 use crate::safe_text::one_line;
 use crate::ui;
 use anyhow::{Context, Result, bail};
@@ -97,14 +97,14 @@ impl Repo {
             &refspec,
         ];
         let mut command = self.command(&[&NO_BITMAPS[..], &push].concat());
-        super::without_grafts(&mut command).stdout(stdout);
+        without_grafts(&mut command).stdout(stdout);
         Ok(command)
     }
 
     /// Makes the branch of `destination` track it, as `git push --set-upstream` does, once a push
     /// that [`Destination::sets_upstream`] has gone.
     pub fn set_upstream(&self, destination: &Destination) -> Result<()> {
-        let key = |name: &str| format!("branch.{}.{name}", destination.local);
+        let key = |name: &str| format!("branch.{}.{name}", destination.local());
         let merge = format!("refs/heads/{}", destination.branch);
         self.git(&["config", &key("remote"), &destination.remote])?;
         self.git(&["config", &key("merge"), &merge])?;

@@ -1,7 +1,8 @@
 //! The history: commits with their summaries, patches, parents and trees, read from `git log` by
 //! marks no message can hold, and the last pull that changed a branch.
 
-use super::{CommitId, Repo, exclude_pathspecs, random_hex, with_revisions};
+use super::commit_id::CommitId;
+use super::{Repo, exclude_pathspecs, random_hex, with_revisions};
 use crate::safe_text::one_line;
 use anyhow::{Context, Result};
 
@@ -388,7 +389,7 @@ impl LogMarks {
 /// The commit a record of [`Repo::commits`]'s log holds: its hashes, author, date, subject and
 /// body, each on lines of their own. Fails on a record without a commit's hashes, as when the marks
 /// didn't come out as written, rather than read a commit as none.
-pub(super) fn commit_of_record(text: &str) -> Result<Commit> {
+fn commit_of_record(text: &str) -> Result<Commit> {
     let mut lines = text.lines();
     let id = lines
         .next()

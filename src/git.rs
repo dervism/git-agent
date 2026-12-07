@@ -36,7 +36,6 @@ pub use rewrite::amend_message_line;
 pub use tips::{CommitMade, MovedRef, Tips};
 
 use anyhow::{Result, bail};
-use failure::failure;
 pub(crate) use failure::without_credentials;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};

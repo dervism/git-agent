@@ -1,7 +1,8 @@
 //! What the work tree and the index hold: ignored and untracked files, staged and unmerged
 //! paths, an operation in progress, and whether anything changed.
 
-use super::{Repo, Scope, lossless, nul_joined};
+use super::diff::Scope;
+use super::{Repo, lossless, nul_joined};
 use anyhow::Result;
 
 impl Repo {

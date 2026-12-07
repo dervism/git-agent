@@ -2,7 +2,8 @@
 //! a few in the order git reads them, a value read as git reads a boolean, and where the user's
 //! attributes file is.
 
-use super::{Repo, failure};
+use super::Repo;
+use super::failure::failure;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 

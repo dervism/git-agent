@@ -1,10 +1,11 @@
 //! Where HEAD and the refs point, before a commit and after it, and the commits new between them:
 //! what a commit, and the hooks it runs, made.
 
+use super::Repo;
+use super::commit_id::CommitId;
 use super::commit_id::object_hash;
 use super::log::{LogMarks, UNREADABLE_LOG};
 use super::run::stream_of;
-use super::{CommitId, Repo};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -251,8 +252,8 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{isolate, isolated_repo, run, short_head};
     use super::*;
+    use crate::git::test_support::{isolate, isolated_repo, run, short_head};
     use std::path::Path;
     use tempfile::TempDir;
 

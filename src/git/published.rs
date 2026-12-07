@@ -14,7 +14,7 @@ use std::io::BufRead;
 impl Repo {
     /// Runs a read for the secret checks, as [`Repo::published_command`] sets it up, and gives
     /// `read` git's output as git writes it, so that none of it is held whole.
-    pub(super) fn stream_published<T>(
+    fn stream_published<T>(
         &self,
         args: &[&str],
         read: impl FnOnce(&mut dyn BufRead) -> Result<T>,
@@ -50,7 +50,7 @@ impl Repo {
     /// This repository with a copy of its index in `folder`, where every change to a tracked
     /// file is staged, as `git commit --all` stages them. That writes the blobs the commit
     /// would write.
-    pub(super) fn staged_as_commit_all(&self, folder: &PrivateDir) -> Result<Repo> {
+    fn staged_as_commit_all(&self, folder: &PrivateDir) -> Result<Repo> {
         let index = folder.path().join("index");
         let real = self.git_path("index")?;
         if real.exists() {
@@ -119,7 +119,7 @@ impl Repo {
 /// The options of a diff read for the secret checks: no textconv, a submodule as the commit it
 /// points to, and the settings that change
 /// what a diff shows pinned to git's defaults.
-pub(super) const PUBLISHED_DIFF: [&str; 10] = [
+const PUBLISHED_DIFF: [&str; 10] = [
     "--no-color",
     "--no-ext-diff",
     "--no-textconv",

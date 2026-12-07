@@ -18,7 +18,7 @@ pub struct Blob {
 
 impl Blob {
     /// The blob `hash` that `child`, a `git cat-file` with its output piped, writes.
-    pub(super) fn new(mut child: Child, hash: &str) -> io::Result<Self> {
+    fn new(mut child: Child, hash: &str) -> io::Result<Self> {
         let stdout = child
             .stdout
             .take()
@@ -60,7 +60,7 @@ pub struct BlobBatch {
 impl BlobBatch {
     /// The reader of `child`, a `git cat-file` whose `--batch` format ends each header with
     /// ` <mark>`, and with its input and output piped.
-    pub(super) fn new(mut child: Child, mark: String) -> io::Result<Self> {
+    fn new(mut child: Child, mark: String) -> io::Result<Self> {
         let started = || io::Error::other("git cat-file was started without its input and output");
         let input = child.stdin.take().ok_or_else(started)?;
         let output = child.stdout.take().ok_or_else(started)?;
@@ -149,7 +149,7 @@ impl<W: Write, R: BufRead> Batch<W, R> {
 
 /// The size a `git cat-file --batch` header such as `<hash> blob 120` gives for the blob
 /// `hash`, or `None` for any other answer, such as `<hash> missing` or another object's type.
-pub(super) fn size_in(hash: &str, header: &str) -> Option<u64> {
+fn size_in(hash: &str, header: &str) -> Option<u64> {
     match header.split(' ').collect::<Vec<_>>()[..] {
         [named, "blob", size] if named == hash => size.parse().ok(),
         _ => None,

@@ -58,7 +58,7 @@ impl Repo {
 /// messages as they are, so a line that asks git for a message would have it commit its whole
 /// template, with the todo's paths in it; and git ends a rebase that a line stops, such as `break`
 /// or `edit`, as if it had finished.
-pub(super) fn refuse_todo_lines_tidy_doesnt_write(todo: &str) -> Result<()> {
+fn refuse_todo_lines_tidy_doesnt_write(todo: &str) -> Result<()> {
     let foreign = todo.lines().find(|line| {
         let mut words = line.split_whitespace();
         match (words.next(), words.next()) {
@@ -77,7 +77,7 @@ pub(super) fn refuse_todo_lines_tidy_doesnt_write(todo: &str) -> Result<()> {
 /// Fails on a `todo` git-agent won't rebase with: one with a line tidy doesn't write, or one that
 /// folds commits on a git whose folds change messages. `version` gives what `git version` prints,
 /// and is asked only for a todo whose lines pass and that folds.
-pub(super) fn refuse_todo(todo: &str, version: impl FnOnce() -> Result<String>) -> Result<()> {
+fn refuse_todo(todo: &str, version: impl FnOnce() -> Result<String>) -> Result<()> {
     refuse_todo_lines_tidy_doesnt_write(todo)?;
     if folds(todo) {
         refuse_folds_on(&version()?)?;
@@ -88,7 +88,7 @@ pub(super) fn refuse_todo(todo: &str, version: impl FnOnce() -> Result<String>) 
 /// The oldest git whose folds keep the message of the commit they fold into as it is stored.
 /// Before 2.31, the last `fixup` of a fold commits with `--cleanup=strip`, whatever
 /// `commit.cleanup` says, and drops the message's `#` lines.
-pub(super) const FOLDS_KEEP_MESSAGES: GitVersion = GitVersion {
+const FOLDS_KEEP_MESSAGES: GitVersion = GitVersion {
     major: 2,
     minor: 31,
 };
@@ -119,7 +119,7 @@ impl fmt::Display for GitVersion {
 }
 
 /// A number of a release, in digits only.
-pub(super) fn release_number(text: &str) -> Option<u32> {
+fn release_number(text: &str) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -127,10 +127,10 @@ pub(super) fn release_number(text: &str) -> Option<u32> {
 }
 
 /// The commands of a rebase's todo that fold a commit into the one before it.
-pub(super) const FOLD_COMMANDS: [&str; 4] = ["fixup", "f", "squash", "s"];
+const FOLD_COMMANDS: [&str; 4] = ["fixup", "f", "squash", "s"];
 
 /// Whether `todo` folds a commit into the one before it, by any of [`FOLD_COMMANDS`].
-pub(super) fn folds(todo: &str) -> bool {
+fn folds(todo: &str) -> bool {
     todo.lines().any(|line| {
         line.split_whitespace()
             .next()
@@ -140,7 +140,7 @@ pub(super) fn folds(todo: &str) -> bool {
 
 /// Fails unless `printed`, what `git version` printed, names a git whose folds keep messages
 /// whole ([`FOLDS_KEEP_MESSAGES`]).
-pub(super) fn refuse_folds_on(printed: &str) -> Result<()> {
+fn refuse_folds_on(printed: &str) -> Result<()> {
     let shown = printed.trim();
     match GitVersion::parse(printed) {
         Some(version) if version >= FOLDS_KEEP_MESSAGES => Ok(()),
@@ -159,11 +159,7 @@ pub(super) fn refuse_folds_on(printed: &str) -> Result<()> {
 /// HEAD. Each git command it runs is the worktree's, without hooks and without the variables that
 /// tie git-agent to the user's repository, such as `GIT_DIR`, so that the rebase stays in the
 /// worktree. A rebase that fails, or stops before the end of the list, is aborted.
-pub(super) fn rebase(
-    worktree: &TempWorktree,
-    base: Option<&str>,
-    todo_path: &Path,
-) -> Result<String> {
+fn rebase(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Result<String> {
     let output = rebase_command(worktree, base, todo_path)
         .output()
         .context("failed to run git rebase")?;
@@ -183,11 +179,7 @@ pub(super) fn rebase(
 /// keeps the messages of the commits it makes again as they are stored
 /// (`commit.cleanup=verbatim`), which is safe since [`Repo::rewrite`] lets no line through that
 /// asks git for a message.
-pub(super) fn rebase_command(
-    worktree: &TempWorktree,
-    base: Option<&str>,
-    todo_path: &Path,
-) -> Command {
+fn rebase_command(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Command {
     let mut command = worktree.git_in_foreground(&[
         "-c",
         "rebase.updateRefs=false",
@@ -211,12 +203,12 @@ pub(super) fn rebase_command(
 }
 
 /// Ends the rebase in progress in `worktree`, if there is one, as it was before.
-pub(super) fn abort_rebase(worktree: &TempWorktree) {
+fn abort_rebase(worktree: &TempWorktree) {
     let _ = worktree.git_in_foreground(&["rebase", "--abort"]).output();
 }
 
 /// Why the rebase whose `output` this is failed: the conflicts it ran into, or git's error.
-pub(super) fn rebase_failure(output: &std::process::Output) -> anyhow::Error {
+fn rebase_failure(output: &std::process::Output) -> anyhow::Error {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let conflicts: Vec<&str> = stdout
@@ -236,12 +228,12 @@ pub(super) fn rebase_failure(output: &std::process::Output) -> anyhow::Error {
 
 /// Whether a rebase is still in progress in `worktree`, as one is after a line that stops it,
 /// though git exits as if it had finished.
-pub(super) fn rebase_in_progress(worktree: &TempWorktree) -> Result<bool> {
+fn rebase_in_progress(worktree: &TempWorktree) -> Result<bool> {
     Ok(worktree.git_path("rebase-merge")?.exists())
 }
 
 /// The start of the rebase todo line that gives the commit just made a new message from a file.
-pub(super) const AMEND_MESSAGE: &str =
+const AMEND_MESSAGE: &str =
     "exec git commit --amend --quiet --no-verify --allow-empty --cleanup=whitespace --file";
 
 /// The rebase todo line that gives the commit just made the message in the file at `path`, as
@@ -252,7 +244,7 @@ pub fn amend_message_line(path: &Path) -> String {
 
 /// The path of the message file in `line`, if `line` is exactly what [`amend_message_line`] writes
 /// for it: the shell then reads the path as one word, and nothing runs after it.
-pub(super) fn amend_message_path(line: &str) -> Option<PathBuf> {
+fn amend_message_path(line: &str) -> Option<PathBuf> {
     let quoted = line.strip_prefix(AMEND_MESSAGE)?.strip_prefix(' ')?;
     let inside = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
     let path = PathBuf::from(inside.replace(r"'\''", "'"));

@@ -11,7 +11,7 @@ use std::path::Path;
 /// git's built-in diff drivers for common languages, by file extension. With
 /// them, `git blame -L :name` and `git log -L` find functions inside classes
 /// and impl blocks, and hunk headers name the enclosing function.
-pub(super) const FUNCTION_DRIVERS: &str = "\
+const FUNCTION_DRIVERS: &str = "\
 *.rs diff=rust
 *.py diff=python
 *.go diff=golang

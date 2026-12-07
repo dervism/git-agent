@@ -45,7 +45,7 @@ impl Repo {
 
     /// The `git commit` that commits the message in `message_file`, with the scope and
     /// arguments of [`Repo::commit`].
-    pub(super) fn commit_command(
+    fn commit_command(
         &self,
         message_file: &Path,
         scope: Scope,
@@ -127,7 +127,7 @@ impl Repo {
 
 /// How a `git commit` ended, and the lines it wrote to stdout without their styles: its summary of
 /// the commit, or why it made none.
-pub(super) struct CommitRun {
+struct CommitRun {
     status: ExitStatus,
     said: Vec<String>,
 }
@@ -135,7 +135,7 @@ pub(super) struct CommitRun {
 /// Runs `command`, a `git commit`, with `stderr` for git's errors and the hooks' output. git's
 /// stdout is a pipe that is read whole, so a reader of git-agent's output that has gone away
 /// can't kill git once the commit exists.
-pub(super) fn run_commit(mut command: Command, stderr: Stdio) -> Result<CommitRun> {
+fn run_commit(mut command: Command, stderr: Stdio) -> Result<CommitRun> {
     let output = command
         .stdout(Stdio::piped())
         .stderr(stderr)

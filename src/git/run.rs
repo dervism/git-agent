@@ -2,8 +2,9 @@
 //! runners on it, for git's output as text or bytes, a list of names, input on its standard input,
 //! or its output as it streams.
 
+use super::failure::failure;
 use super::{
-    NO_HOOKS, PATHSPEC_SETTINGS, READABLE_NAMES, Repo, UTF8_LOGS, WHOLE_TREE, failure, lossless,
+    NO_HOOKS, PATHSPEC_SETTINGS, READABLE_NAMES, Repo, UTF8_LOGS, WHOLE_TREE, lossless,
     without_grafts,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 /// rather than as `git replace` shows them, a blank context line as git prints it by default,
 /// so that line numbers come out right, and git's default size above which a file counts as
 /// binary.
-pub(super) const PUBLISHED_SETTINGS: [&str; 5] = [
+const PUBLISHED_SETTINGS: [&str; 5] = [
     "--no-replace-objects",
     "-c",
     "diff.suppressBlankEmpty=false",
@@ -160,7 +161,7 @@ impl Repo {
 }
 
 /// `args` with the settings of a read whose output names files to people or models.
-pub(super) fn readable<'a>(args: &[&'a str]) -> Vec<&'a str> {
+fn readable<'a>(args: &[&'a str]) -> Vec<&'a str> {
     [&READABLE_NAMES[..], &WHOLE_TREE, &UTF8_LOGS, args].concat()
 }
 
@@ -206,7 +207,7 @@ pub(super) fn stream_of<T>(
 
 /// `command` started with its output piped, and its input piped too when there's `input` for it.
 /// A write to git that fails shows as git's own failure.
-pub(super) fn spawned(mut command: Command, input: Option<&[u8]>) -> Result<std::process::Child> {
+fn spawned(mut command: Command, input: Option<&[u8]>) -> Result<std::process::Child> {
     let stdin = if input.is_some() {
         Stdio::piped()
     } else {
@@ -222,7 +223,7 @@ pub(super) fn spawned(mut command: Command, input: Option<&[u8]>) -> Result<std:
 
 /// The `outcome` of a read of git's output, unless git `failed`: then git's failure, with the
 /// read's error under it.
-pub(super) fn settled<T>(outcome: Result<T>, failed: Option<String>) -> Result<T> {
+fn settled<T>(outcome: Result<T>, failed: Option<String>) -> Result<T> {
     match (outcome, failed) {
         (Err(error), Some(failed)) => Err(error.context(failed)),
         (Ok(_), Some(failed)) => Err(anyhow!(failed)),
@@ -231,7 +232,7 @@ pub(super) fn settled<T>(outcome: Result<T>, failed: Option<String>) -> Result<T
 }
 
 /// Runs `command`, git with `args`, and returns its stdout as it is, failing with its stderr.
-pub(super) fn stdout_of(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
+fn stdout_of(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
     let output = command
         .output()
         .context("failed to run git; is it installed?")?;

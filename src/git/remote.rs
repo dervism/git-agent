@@ -2,9 +2,10 @@
 //! `git push` of the current branch would go by the user's settings, what each place it goes to has
 //! already, and the branch a new branch starts from.
 
+use super::Repo;
 use super::commit_id::object_hash;
+use super::failure::{failure, without_credentials};
 use super::settings::git_bool;
-use super::{Repo, failure, without_credentials};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 
@@ -14,7 +15,7 @@ use std::collections::BTreeSet;
 pub struct Destination {
     pub remote: String,
     pub branch: String,
-    pub(super) local: String,
+    local: String,
     upstream: Option<Upstream>,
     pub(super) submodules: Submodules,
 }
@@ -34,14 +35,14 @@ impl Destination {
 /// The branch a local branch pulls from, as `branch.<name>.remote` and `branch.<name>.merge`
 /// name it.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Upstream {
+struct Upstream {
     remote: String,
     branch: String,
 }
 
 /// What a bare `git push` does by `push.default`, `simple`, git's default, when it isn't set.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum PushDefault {
+enum PushDefault {
     Nothing,
     Current,
     Upstream,
@@ -77,7 +78,7 @@ pub(super) enum Submodules {
 }
 
 /// The settings that say what git push does with submodules, as `git config` names them.
-pub(super) const SUBMODULE_SETTINGS: &str = r"^(push\.recursesubmodules|submodule\.recurse)$";
+const SUBMODULE_SETTINGS: &str = r"^(push\.recursesubmodules|submodule\.recurse)$";
 
 impl Submodules {
     /// What the `settings` ask of a push, each a name as `git config` lists it with its value,
@@ -221,7 +222,7 @@ impl Repo {
 
     /// The URLs a push to `remote` goes to, with `push`, or those it's fetched from, the first
     /// one being where a fetch goes.
-    pub(super) fn urls(&self, remote: &str, push: bool) -> Result<Vec<String>> {
+    fn urls(&self, remote: &str, push: bool) -> Result<Vec<String>> {
         let mut args = vec!["remote", "get-url", "--all"];
         if push {
             args.push("--push");
@@ -232,14 +233,14 @@ impl Repo {
 
     /// Whether `remote` fetches every branch into its own remote-tracking refs, as git sets a
     /// remote up, and nothing else: then a pruned fetch leaves those refs as its branches.
-    pub(super) fn fetches_every_branch(&self, remote: &str) -> Result<bool> {
+    fn fetches_every_branch(&self, remote: &str) -> Result<bool> {
         let refspecs = self.settings(&format!("remote.{remote}.fetch"))?;
         Ok(refspecs == [format!("+refs/heads/*:refs/remotes/{remote}/*")])
     }
 
     /// The commits the branches at `url` are at, as `git ls-remote` lists them, those that are
     /// here, each once.
-    pub(super) fn tips_at(&self, url: &str) -> Result<Vec<String>> {
+    fn tips_at(&self, url: &str) -> Result<Vec<String>> {
         let listed = self.git(&["ls-remote", "--heads", "--", url])?;
         let tips: BTreeSet<&str> = listed
             .lines()
@@ -250,7 +251,7 @@ impl Repo {
     }
 
     /// The hashes among `hashes` of the commits this repository has.
-    pub(super) fn commits_here(&self, hashes: &[&str]) -> Result<Vec<String>> {
+    fn commits_here(&self, hashes: &[&str]) -> Result<Vec<String>> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
@@ -272,7 +273,7 @@ impl Repo {
     }
 
     /// What a push does with submodules, by the user's settings.
-    pub(super) fn submodules_on_push(&self) -> Result<Submodules> {
+    fn submodules_on_push(&self) -> Result<Submodules> {
         let settings = self.settings_matching(SUBMODULE_SETTINGS)?;
         Submodules::asked_by(
             settings
@@ -283,7 +284,7 @@ impl Repo {
 
     /// The upstream of `local`, if it has one. A branch that tracks another branch of this
     /// repository has no remote to push to.
-    pub(super) fn upstream_of(&self, local: &str) -> Result<Option<Upstream>> {
+    fn upstream_of(&self, local: &str) -> Result<Option<Upstream>> {
         let remote = self.setting(&format!("branch.{local}.remote"))?;
         let merge = self.setting(&format!("branch.{local}.merge"))?;
         let (Some(remote), Some(merge)) = (remote, merge) else {
@@ -301,7 +302,7 @@ impl Repo {
 
     /// The remote a bare `git push` of `local` would use: its `pushRemote`, `remote.pushDefault`,
     /// or the remote it pulls from.
-    pub(super) fn push_remote_of(&self, local: &str) -> Result<Option<String>> {
+    fn push_remote_of(&self, local: &str) -> Result<Option<String>> {
         let branch = format!("refs/heads/{local}");
         let remote = self.git(&["for-each-ref", "--format=%(push:remotename)", &branch])?;
         Ok(Some(remote.trim().to_owned()).filter(|remote| !remote.is_empty()))
@@ -318,7 +319,7 @@ impl Repo {
     }
 
     /// `remote.pushDefault` if set, else the only remote, else `origin`.
-    pub(super) fn push_remote(&self) -> Result<String> {
+    fn push_remote(&self) -> Result<String> {
         if let Some(remote) = self.setting("remote.pushDefault")? {
             return Ok(remote);
         }
@@ -341,12 +342,7 @@ impl Repo {
     /// Fetches `refspecs` from `remote`, all its branches by its own refspec when there are none,
     /// with `options`, through the terminal, so that git can show errors and ask for
     /// credentials.
-    pub(super) fn fetch_from(
-        &self,
-        remote: &str,
-        options: &[&str],
-        refspecs: &[&str],
-    ) -> Result<()> {
+    fn fetch_from(&self, remote: &str, options: &[&str], refspecs: &[&str]) -> Result<()> {
         let args = [
             &["fetch", "--quiet"][..],
             options,
@@ -418,7 +414,7 @@ impl Repo {
 /// The branch on `remote` that a bare `git push` of `local`, whose upstream is `upstream`, goes to
 /// by `default`, as git chooses it, for this branch alone. Where git would push nothing, so does
 /// this.
-pub(super) fn branch_pushed(
+fn branch_pushed(
     default: PushDefault,
     local: &str,
     remote: &str,

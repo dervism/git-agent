@@ -1194,6 +1194,7 @@ mod tests {
         );
         let allowed = [
             "git.rs",
+            "git/run.rs",
             "git/worktree.rs",
             "github.rs",
             "split/command.rs",

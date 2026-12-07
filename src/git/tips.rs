@@ -1,7 +1,8 @@
 //! Where HEAD and the refs point, before a commit and after it, and the commits new between them:
 //! what a commit, and the hooks it runs, made.
 
-use super::{CommitId, LogMarks, Repo, UNREADABLE_LOG, object_hash, stream_of};
+use super::run::stream_of;
+use super::{CommitId, LogMarks, Repo, UNREADABLE_LOG, object_hash};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

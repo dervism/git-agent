@@ -4,15 +4,18 @@ pub mod blob;
 mod commit_id;
 pub mod diff;
 mod failure;
+mod index;
 pub mod lossless;
 pub mod names;
 mod push;
 mod run;
 mod settings;
+mod status;
 mod tips;
 pub mod worktree;
 
 pub use commit_id::CommitId;
+pub use index::IndexEntry;
 pub use push::Destination;
 pub use tips::{CommitMade, MovedRef, Tips};
 
@@ -83,22 +86,6 @@ pub struct Pull {
     pub after: String,
     /// When it happened, e.g. "2 hours ago".
     pub when: String,
-}
-
-/// A path the index holds differently from `HEAD`, as `git diff --cached --raw` shows it: the
-/// mode and object a commit would hold, or mode `000000` and a zero object for a removal.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndexEntry {
-    pub mode: String,
-    pub object: String,
-    pub path: String,
-}
-
-impl IndexEntry {
-    /// Whether the index holds no entry at the path: it's staged for removal.
-    pub fn is_removal(&self) -> bool {
-        self.mode.bytes().all(|digit| digit == b'0')
-    }
 }
 
 /// A commit's message and patch, as pushing it would publish them.
@@ -317,59 +304,6 @@ impl Repo {
         Some(config.join("git/attributes"))
     }
 
-    /// Runs a `git diff` for a `-z` list of names, as [`Repo::nul_list`] reads it. The
-    /// names are from the top of the work tree, and include those outside the current
-    /// folder, whatever `diff.relative` says.
-    fn diff_names(&self, args: &[&str]) -> Result<Vec<String>> {
-        self.nul_list(&[&WHOLE_TREE[..], args].concat())
-    }
-
-    /// Those of `paths` that git ignores, by every `.gitignore` and exclude file there is.
-    pub fn ignored(&self, paths: &[String]) -> Result<Vec<String>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        // check-ignore reads paths from the current folder, and these are from the top.
-        let output = self.at_top()?.git_with_input_and_output(
-            &["check-ignore", "-z", "--stdin"],
-            &nul_joined(paths),
-            &[0, 1],
-        )?;
-        Ok(output
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty())
-            .map(lossless::to_text)
-            .collect())
-    }
-
-    /// The paths that are staged, also before the first commit.
-    pub fn staged_paths(&self) -> Result<Vec<String>> {
-        self.diff_names(&["diff", "--cached", "--name-only", "-z", "--no-renames"])
-    }
-
-    /// Takes new files out of the index again, leaving them in the work tree. Only for
-    /// files HEAD doesn't have: on a committed file, this would stage its deletion.
-    pub fn unstage_new_files(&self, paths: &[String]) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        // `git rm` refuses a pathspec file outside the top of the work tree.
-        self.at_top()?.git_with_input(
-            &[
-                "rm",
-                "--cached",
-                // Only the index changes, so this can't lose work. Without it, git keeps an
-                // entry whose content differs from both the file and HEAD.
-                "--force",
-                "--quiet",
-                "--ignore-unmatch",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &top_literal_pathspecs(paths),
-        )
-    }
-
     /// Runs a read for the secret checks, a readable read with [`PUBLISHED_SETTINGS`] and without
     /// grafts, and gives `read` git's output as git writes it, so that none of it is held whole.
     fn stream_published<T>(
@@ -387,63 +321,6 @@ impl Repo {
         let mut command = self.command(&args);
         without_grafts(&mut command);
         (command, args)
-    }
-
-    fn has_diff(&self, args: &[&str]) -> Result<bool> {
-        let output = self
-            .command(
-                &[
-                    &WHOLE_TREE[..],
-                    &["diff", "--quiet", "--no-ext-diff", "--no-textconv"],
-                ]
-                .concat(),
-            )
-            .args(args)
-            .output()
-            .context("failed to run git; is it installed?")?;
-        match output.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => bail!(
-                "`git diff` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }
-    }
-
-    /// Stages all changes, as `git add --all` does, except what the `exclude` pathspecs
-    /// name.
-    pub fn stage_all_except(&self, exclude: &[String]) -> Result<()> {
-        let pathspecs: Vec<Vec<u8>> = std::iter::once(":/")
-            .chain(exclude.iter().map(String::as_str))
-            .map(lossless::to_bytes)
-            .collect();
-        self.git_with_input(
-            &[
-                "add",
-                "--all",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &pathspecs.join(&0),
-        )
-    }
-
-    /// The untracked files that no ignore rule covers, each file listed on its
-    /// own and relative to the top of the work tree.
-    pub fn untracked_files(&self) -> Result<Vec<String>> {
-        let status = self.nul_list(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
-        let mut files = Vec::new();
-        let mut entries = status.iter();
-        while let Some(entry) = entries.next() {
-            if let Some(path) = entry.strip_prefix("?? ") {
-                files.push(path.to_owned());
-            } else if entry.get(..2).is_some_and(|code| code.contains(['R', 'C'])) {
-                // A rename or copy is followed by the path it came from.
-                entries.next();
-            }
-        }
-        Ok(files)
     }
 
     /// The top directory of the work tree.
@@ -535,29 +412,6 @@ impl Repo {
         })
     }
 
-    /// Writes the index as a tree and returns its hash.
-    pub fn write_tree(&self) -> Result<String> {
-        Ok(self.git(&["write-tree"])?.trim().to_owned())
-    }
-
-    /// Whether the changes in `scope` differ from what they'd be if `tree` were
-    /// committed: the index for staged changes, and the work tree for tracked
-    /// ones. It goes by the same settings as the changes themselves, so a file
-    /// marked to be left out counts as it does there.
-    pub fn differs_from_tree(&self, scope: Scope, tree: &str) -> Result<bool> {
-        match scope {
-            Scope::Staged => self.has_diff(&["--cached", tree]),
-            // The work tree can't show which commit a submodule should be at: only
-            // the index says that, and a moved one isn't in the index yet.
-            Scope::Tracked => self.has_diff(&["--ignore-submodules=all", tree]),
-        }
-    }
-
-    /// The files in the index with conflicts that aren't resolved yet.
-    pub fn unmerged_paths(&self) -> Result<Vec<String>> {
-        self.diff_names(&["diff", "--name-only", "--diff-filter=U", "-z"])
-    }
-
     /// The paths `commit` changes, with both paths of a rename: against its first parent, or
     /// all of them for a first commit.
     pub fn files_of(&self, commit: &CommitId) -> Result<Vec<String>> {
@@ -607,153 +461,6 @@ impl Repo {
             from,
             to,
         ])
-    }
-
-    /// The paths at which the index differs from `commit`.
-    pub fn staged_against(&self, commit: &str) -> Result<Vec<String>> {
-        self.diff_names(&[
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--ignore-submodules=none",
-            commit,
-        ])
-    }
-
-    /// Sets `paths` in the index to what `commit` holds, leaving the rest of the index and
-    /// the work tree alone. No paths means nothing happens: `git reset` with an empty
-    /// list of paths would reset everything.
-    pub fn reset_paths(&self, commit: &str, paths: &[String]) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        self.git_with_input(
-            &[
-                "reset",
-                "--quiet",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-                commit,
-            ],
-            &top_literal_pathspecs(paths),
-        )
-    }
-
-    /// Staged submodule pointers that `git diff --cached` doesn't show, because of an
-    /// `ignore` setting. A plain `git commit` commits them all the same.
-    pub fn hidden_staged_pointers(&self) -> Result<Vec<String>> {
-        Ok(self
-            .hidden_staged_entries()?
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect())
-    }
-
-    /// The index entries of the [hidden staged pointers](Repo::hidden_staged_pointers),
-    /// so that they can be put back as they are.
-    pub fn hidden_staged_entries(&self) -> Result<Vec<IndexEntry>> {
-        let all = raw_entries(&self.diff_names(&[
-            "diff",
-            "--cached",
-            "--raw",
-            "--no-abbrev",
-            "-z",
-            "--no-renames",
-            "--ignore-submodules=none",
-        ])?)?;
-        let shown = self.diff_names(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
-        Ok(all
-            .into_iter()
-            .filter(|entry| !shown.contains(&entry.path))
-            .collect())
-    }
-
-    /// Puts `entries` into the index as they are: a pointer at its object, and a removal
-    /// as no entry at all.
-    pub fn restore_index_entries(&self, entries: &[IndexEntry]) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let records: Vec<u8> = entries
-            .iter()
-            .flat_map(|entry| {
-                let record = format!("{} {}\t{}", entry.mode, entry.object, entry.path);
-                lossless::to_bytes(&record).into_iter().chain([0])
-            })
-            .collect();
-        self.git_with_input(&["update-index", "-z", "--index-info"], &records)
-    }
-
-    /// Paths whose work tree differs from the index, with a submodule whose checkout moved,
-    /// whatever its `ignore` setting says, but not one that's only dirty.
-    pub fn changed_in_work_tree(&self) -> Result<Vec<String>> {
-        self.diff_names(&["diff", "--name-only", "-z", "--ignore-submodules=dirty"])
-    }
-
-    /// Paths whose work tree holds the same kind of thing as the index, but changed: a
-    /// submodule whose checkout moved counts, one that's gone or only dirty doesn't.
-    pub fn modified_in_work_tree(&self) -> Result<Vec<String>> {
-        self.diff_names(&[
-            "diff",
-            "--name-only",
-            "-z",
-            "--ignore-submodules=dirty",
-            "--diff-filter=M",
-        ])
-    }
-
-    /// Moved submodule pointers in the work tree that `git commit --all` commits though
-    /// `git diff` doesn't show them. That's so for `submodule.<name>.ignore=all`, and not
-    /// for `diff.ignoreSubmodules=all`, under which `git commit --all` leaves them out.
-    pub fn hidden_changed_pointers(&self) -> Result<Vec<String>> {
-        let moved = self.changed_in_work_tree()?;
-        let shown = self.diff_names(&[
-            "-c",
-            "diff.ignoreSubmodules=none",
-            "diff",
-            "--name-only",
-            "-z",
-        ])?;
-        Ok(moved
-            .into_iter()
-            .filter(|path| !shown.contains(path))
-            .collect())
-    }
-
-    /// Replaces the index with the tree of `tree_ish`, e.g. `HEAD`.
-    pub fn read_tree(&self, tree_ish: &str) -> Result<()> {
-        self.git(&["read-tree", tree_ish]).map(drop)
-    }
-
-    /// Applies `patch` to the index, leaving the work tree alone.
-    pub fn apply_to_index(&self, patch: &str) -> Result<()> {
-        self.git_with_input(
-            &["apply", "--cached", "--whitespace=nowarn", "-"],
-            &lossless::to_bytes(patch),
-        )
-    }
-
-    pub fn has_staged_changes(&self) -> Result<bool> {
-        self.has_diff(&["--cached"])
-    }
-
-    /// The merge, rebase, cherry-pick or revert that is in progress, if any.
-    pub fn operation_in_progress(&self) -> Result<Option<&'static str>> {
-        const OPERATIONS: [(&str, &str); 5] = [
-            ("MERGE_HEAD", "a merge"),
-            ("rebase-merge", "a rebase"),
-            ("rebase-apply", "a rebase"),
-            ("CHERRY_PICK_HEAD", "a cherry-pick"),
-            ("REVERT_HEAD", "a revert"),
-        ];
-        for (name, operation) in OPERATIONS {
-            if self.git_path(name)?.exists() {
-                return Ok(Some(operation));
-            }
-        }
-        Ok(None)
     }
 
     /// The last `count` commits as `<hash> <subject>` lines, newest first.
@@ -1371,19 +1078,8 @@ impl Repo {
         Ok(!ahead.trim().is_empty())
     }
 
-    /// Whether tracked files have staged or unstaged changes.
-    pub fn has_uncommitted_changes(&self) -> Result<bool> {
-        Ok(self.has_diff(&["--cached"])? || self.has_diff(&[])?)
-    }
-
     pub fn workdir(&self) -> &Path {
         &self.workdir
-    }
-
-    /// Number of untracked, non-ignored paths (directories count once).
-    pub fn untracked_count(&self) -> Result<usize> {
-        let status = self.git(&["status", "--porcelain"])?;
-        Ok(status.lines().filter(|line| line.starts_with("??")).count())
     }
 
     /// Path of a file inside the repository's git directory.
@@ -1805,40 +1501,6 @@ fn nul_joined(paths: &[String]) -> Vec<u8> {
             bytes
         })
         .collect()
-}
-
-/// Reads `git diff --raw -z --no-renames`, split at its NULs, into entries: each is a header
-/// such as `:160000 160000 <old> <new> M`, then the path.
-fn raw_entries(fields: &[String]) -> Result<Vec<IndexEntry>> {
-    fields
-        .chunks(2)
-        .map(|pair| match pair {
-            [header, path] => raw_entry(header, path),
-            _ => bail!("`git diff --raw` ended in the middle of an entry"),
-        })
-        .collect()
-}
-
-fn raw_entry(header: &str, path: &str) -> Result<IndexEntry> {
-    let parts: Vec<&str> = header.strip_prefix(':').unwrap_or("").split(' ').collect();
-    match parts[..] {
-        [_, mode, _, object, _] => Ok(IndexEntry {
-            mode: mode.to_owned(),
-            object: object.to_owned(),
-            path: path.to_owned(),
-        }),
-        _ => bail!("`git diff --raw` gave a line git-agent can't read: {header:?}"),
-    }
-}
-
-/// `paths` as pathspecs that name exactly those paths from the top of the work tree,
-/// wherever git runs, for git's standard input.
-fn top_literal_pathspecs(paths: &[String]) -> Vec<u8> {
-    let pathspecs: Vec<String> = paths
-        .iter()
-        .map(|path| format!(":(top,literal){path}"))
-        .collect();
-    nul_joined(&pathspecs)
 }
 
 fn without_dirty_submodules(patch: &str) -> String {
@@ -2380,80 +2042,24 @@ pub mod test_support {
         })
         .unwrap()
     }
+
+    /// Sets `textconv`, a shell command given the file, as the textconv driver for `*.txt`.
+    pub fn convert_text_files(dir: &Path, textconv: &str) {
+        fs::write(dir.join(".gitattributes"), "*.txt diff=shown\n").unwrap();
+        run(dir, &["config", "diff.shown.textconv", textconv]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        add_remote, commit_elsewhere, git_is_at_least, hook, isolate, isolated_repo, log, names,
-        published_count, push, run,
+        add_remote, commit_elsewhere, convert_text_files, git_is_at_least, hook, isolate,
+        isolated_repo, log, published_count, push, run,
     };
     use super::*;
     use std::cell::Cell;
-    use std::io::{self, Write};
+    use std::io;
     use tempfile::TempDir;
-
-    fn fields(raw: &[&str]) -> Vec<String> {
-        raw.iter().map(ToString::to_string).collect()
-    }
-
-    /// git is stopped when a reader of a large output fails at once, and the output is read to
-    /// the end when a reader stops early, so that neither waits on git for good.
-    #[test]
-    fn stops_or_drains_git_whatever_the_reader_leaves() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("big.txt"), "line\n".repeat(400_000)).unwrap();
-        run(dir.path(), &["add", "big.txt"]);
-        run(dir.path(), &["commit", "-qm", "add big"]);
-        let (sent, got) = std::sync::mpsc::channel();
-
-        std::thread::spawn(move || {
-            let stopped = repo.published_commits(&["HEAD"], |_, _| -> Result<()> { bail!("stop") });
-            let left = repo.published_commits(&["HEAD"], |_, _| Ok(()));
-            sent.send((stopped.is_err(), left.is_ok())).unwrap();
-        });
-
-        let done = got.recv_timeout(std::time::Duration::from_secs(60));
-        assert_eq!(
-            done.expect("git was neither stopped nor drained"),
-            (true, true)
-        );
-    }
-
-    /// git is stopped when the reader fails while git is still busy and writes nothing, rather
-    /// than waited for.
-    #[test]
-    fn stops_git_still_busy_when_the_reader_fails() {
-        let (sent, got) = std::sync::mpsc::channel();
-
-        std::thread::spawn(move || {
-            let mut command = Command::new("sh");
-            command.args(["-c", "exec sleep 30"]);
-            let outcome = stream_of(command, &["log"], None, |_| -> Result<()> { bail!("stop") });
-            sent.send(outcome.map_err(|error| error.to_string()))
-                .unwrap();
-        });
-
-        let outcome = got.recv_timeout(std::time::Duration::from_secs(10));
-        assert_eq!(outcome.expect("git was waited for"), Err("stop".to_owned()));
-    }
-
-    /// When git has failed by the time the reader fails, git's error comes first, with the
-    /// reader's under it.
-    #[test]
-    fn reports_git_failing_before_the_reader() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "printf partial; echo broken >&2; exit 3"]);
-
-        let error = stream_of(command, &["log"], None, |output| -> Result<()> {
-            io::copy(output, &mut io::sink())?;
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            bail!("cut short")
-        })
-        .unwrap_err();
-
-        assert_eq!(format!("{error:#}"), "`git log` failed: broken: cut short");
-    }
 
     /// The published commits go to git on its standard input, so there can be more of them than a
     /// command line can hold.
@@ -2519,68 +2125,6 @@ mod tests {
                 .stream_format()
                 .ends_with(&format!("%H %h%n%B%n{}", marks.field_format()))
         );
-    }
-
-    /// A streamed read fails with what git said when git fails, and with the reader's error,
-    /// rather than git's, when the reader stops first.
-    #[test]
-    fn fails_a_streamed_read_with_git_or_with_the_reader() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        run(dir.path(), &["add", "a.txt"]);
-        run(dir.path(), &["commit", "-qm", "add a"]);
-
-        let missing = repo
-            .published_commits(&["no-such-revision"], |_, _| Ok(()))
-            .unwrap_err()
-            .to_string();
-        let stopped = repo
-            .published_commits(&["HEAD"], |_, _| -> Result<()> { bail!("stopped") })
-            .unwrap_err()
-            .to_string();
-
-        assert!(missing.contains("failed: fatal:"), "{missing}");
-        assert!(missing.contains("no-such-revision"), "{missing}");
-        assert_eq!(stopped, "stopped");
-        assert_eq!(published_count(&repo, &["HEAD~1..HEAD"]), 1);
-    }
-
-    #[test]
-    fn reads_each_kind_of_raw_entry() {
-        let zero = "0".repeat(40);
-        let (old, new) = ("a".repeat(40), "b".repeat(40));
-        let raw = fields(&[
-            &format!(":160000 160000 {old} {new} M"),
-            "library",
-            &format!(":000000 160000 {zero} {new} A"),
-            "a\nb",
-            &format!(":160000 000000 {old} {zero} D"),
-            "gone lib",
-        ]);
-        let entry = |mode: &str, object: &str, path: &str| IndexEntry {
-            mode: mode.to_owned(),
-            object: object.to_owned(),
-            path: path.to_owned(),
-        };
-        assert_eq!(
-            raw_entries(&raw).unwrap(),
-            [
-                entry("160000", &new, "library"),
-                entry("160000", &new, "a\nb"),
-                entry("000000", &zero, "gone lib"),
-            ]
-        );
-        assert!(raw_entries(&[]).unwrap().is_empty());
-    }
-
-    #[test]
-    fn refuses_raw_output_it_cant_read() {
-        let half = fields(&[":160000 160000 a b M"]);
-        assert!(raw_entries(&half).is_err());
-        let short = fields(&[":160000 a M", "library"]);
-        assert!(raw_entries(&short).is_err());
-        let no_colon = fields(&["160000 160000 a b M", "library"]);
-        assert!(raw_entries(&no_colon).is_err());
     }
 
     /// Commits a file with Norwegian letters in its name, then changes it.
@@ -3147,39 +2691,6 @@ mod tests {
     }
 
     #[test]
-    fn tells_when_a_conflict_is_unresolved() {
-        let (dir, repo) = isolated_repo();
-        assert!(repo.unmerged_paths().unwrap().is_empty());
-        let blob = run(dir.path(), &["rev-parse", "HEAD:lib.rs"]);
-        let entry = format!("100644,{},lib.rs", blob.trim());
-        run(dir.path(), &["update-index", "--force-remove", "lib.rs"]);
-        run(
-            dir.path(),
-            &["update-index", "--add", "--cacheinfo", &entry],
-        );
-        assert!(repo.unmerged_paths().unwrap().is_empty());
-        let mut child = Command::new("git")
-            .current_dir(dir.path())
-            .args(["update-index", "--index-info"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let unmerged = format!(
-            "0 {} 0\tlib.rs\n100644 {} 2\tlib.rs\n",
-            "0".repeat(40),
-            blob.trim()
-        );
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(unmerged.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-        assert_eq!(repo.unmerged_paths().unwrap(), ["lib.rs"]);
-    }
-
-    #[test]
     fn sees_changes_whatever_an_external_diff_says() {
         let (dir, repo) = isolated_repo();
         run(dir.path(), &["config", "diff.external", "true"]);
@@ -3426,28 +2937,6 @@ mod tests {
     }
 
     #[test]
-    fn resets_only_the_paths_it_is_given() {
-        let (dir, repo) = isolated_repo();
-        for name in ["a*", "ab", "blå bær", ":colon"] {
-            fs::write(dir.path().join(name), "one\n").unwrap();
-        }
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "add them"]);
-        for name in ["a*", "ab", "blå bær", ":colon"] {
-            fs::write(dir.path().join(name), "two\n").unwrap();
-        }
-        run(dir.path(), &["add", "--all"]);
-
-        repo.reset_paths("HEAD", &[]).unwrap();
-        assert_eq!(repo.staged_against("HEAD").unwrap().len(), 4);
-
-        repo.reset_paths("HEAD", &names(&["a*", "blå bær", ":colon"]))
-            .unwrap();
-        assert_eq!(repo.staged_against("HEAD").unwrap(), ["ab"]);
-        assert_eq!(fs::read_to_string(dir.path().join("a*")).unwrap(), "two\n");
-    }
-
-    #[test]
     fn lists_both_paths_of_a_rename_as_changed() {
         let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("old.txt"), "the same text\n").unwrap();
@@ -3460,63 +2949,6 @@ mod tests {
             ["new.txt", "old.txt"]
         );
         assert!(repo.changed_between("HEAD", "HEAD").unwrap().is_empty());
-    }
-
-    #[test]
-    fn stages_all_but_what_it_is_told_to_leave_out_from_a_subfolder() {
-        let (dir, _repo) = isolated_repo();
-        fs::create_dir(dir.path().join("sub")).unwrap();
-        for name in [
-            "keep.txt",
-            "key*.pem",
-            "key1.pem",
-            "sub/deep.o",
-            "sub/keep.txt",
-        ] {
-            fs::write(dir.path().join(name), "x\n").unwrap();
-        }
-        let repo = Repo::open(dir.path().join("sub")).unwrap();
-        repo.stage_all_except(&names(&[
-            ":(top,exclude,literal)key*.pem",
-            ":(top,exclude,glob)**/*.o",
-        ]))
-        .unwrap();
-        let staged = run(dir.path(), &["diff", "--cached", "--name-only"]);
-        assert_eq!(staged, "keep.txt\nkey1.pem\nsub/keep.txt\n");
-    }
-
-    #[test]
-    fn stages_everything_with_nothing_to_leave_out() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-        repo.stage_all_except(&[]).unwrap();
-        assert_eq!(repo.staged_against("HEAD").unwrap(), ["a.txt"]);
-    }
-
-    #[test]
-    fn lists_conflicts_outside_the_folder_whatever_diff_relative_says() {
-        let (dir, _repo) = isolated_repo();
-        fs::create_dir(dir.path().join("sub")).unwrap();
-        fs::write(dir.path().join("sub/s.txt"), "s\n").unwrap();
-        fs::write(dir.path().join("f.txt"), "base\n").unwrap();
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "base"]);
-        fs::write(dir.path().join("f.txt"), "stashed\n").unwrap();
-        run(dir.path(), &["stash", "-q"]);
-        fs::write(dir.path().join("f.txt"), "theirs\n").unwrap();
-        run(dir.path(), &["commit", "-q", "-a", "-m", "theirs"]);
-        let popped = Command::new("git")
-            .current_dir(dir.path())
-            .args(["stash", "pop", "-q"])
-            .output()
-            .unwrap();
-        assert!(!popped.status.success());
-        run(dir.path(), &["config", "diff.relative", "true"]);
-        let repo = Repo::open(dir.path().join("sub")).unwrap();
-        assert_eq!(repo.unmerged_paths().unwrap(), ["f.txt"]);
-        fs::write(dir.path().join("sub/s.txt"), "s2\n").unwrap();
-        run(dir.path(), &["add", "sub/s.txt"]);
-        assert_eq!(repo.staged_paths().unwrap(), ["f.txt", "sub/s.txt"]);
     }
 
     #[test]
@@ -3654,101 +3086,6 @@ mod tests {
     }
 
     #[test]
-    fn lists_a_conflicted_submodule_under_any_ignore_setting() {
-        let (dir, repo, _library, moved) = test_support::with_submodule();
-        let base = run(dir.path(), &["rev-parse", "HEAD:library"]);
-        let info = format!(
-            "0 {zero} 0\tlibrary\n160000 {base} 1\tlibrary\n160000 {moved} 2\tlibrary\n\
-             160000 {base} 3\tlibrary\n",
-            zero = "0".repeat(40),
-            base = base.trim()
-        );
-        let mut child = Command::new("git")
-            .current_dir(dir.path())
-            .args(["update-index", "--index-info"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(info.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-        for (key, value) in [
-            ("submodule.library.ignore", "all"),
-            ("diff.ignoreSubmodules", "all"),
-        ] {
-            run(dir.path(), &["config", key, value]);
-            assert_eq!(repo.unmerged_paths().unwrap(), ["library"], "{key}");
-        }
-    }
-
-    #[test]
-    fn lists_unmerged_files_once_each_with_their_real_names() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("Kjøre.txt"), "base\n").unwrap();
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "base"]);
-        fs::write(dir.path().join("Kjøre.txt"), "stashed\n").unwrap();
-        run(dir.path(), &["stash", "-q"]);
-        fs::write(dir.path().join("Kjøre.txt"), "theirs\n").unwrap();
-        run(dir.path(), &["commit", "-q", "-a", "-m", "theirs"]);
-        let popped = Command::new("git")
-            .current_dir(dir.path())
-            .args(["stash", "pop", "-q"])
-            .output()
-            .unwrap();
-        assert!(!popped.status.success());
-        assert_eq!(repo.unmerged_paths().unwrap(), ["Kjøre.txt"]);
-    }
-
-    #[test]
-    fn finds_pointers_the_diff_hides_under_a_submodule_setting() {
-        let (dir, repo, _library, moved) = test_support::with_submodule();
-        run(dir.path(), &["config", "submodule.library.ignore", "all"]);
-        test_support::move_pointer(dir.path(), &moved);
-        assert!(!repo.has_diff(&[]).unwrap());
-        assert_eq!(repo.hidden_changed_pointers().unwrap(), ["library"]);
-        assert!(repo.hidden_staged_pointers().unwrap().is_empty());
-
-        run(dir.path(), &["add", "--all"]);
-        assert!(!repo.has_diff(&["--cached"]).unwrap());
-        assert_eq!(repo.hidden_staged_pointers().unwrap(), ["library"]);
-    }
-
-    #[test]
-    fn finds_only_staged_pointers_under_the_diff_setting() {
-        let (dir, repo, _library, moved) = test_support::with_submodule();
-        run(dir.path(), &["config", "diff.ignoreSubmodules", "all"]);
-        test_support::move_pointer(dir.path(), &moved);
-        assert!(repo.hidden_changed_pointers().unwrap().is_empty());
-        assert!(repo.hidden_staged_pointers().unwrap().is_empty());
-
-        run(dir.path(), &["add", "--all"]);
-        assert_eq!(repo.hidden_staged_pointers().unwrap(), ["library"]);
-    }
-
-    #[test]
-    fn finds_no_hidden_pointers_when_the_diff_shows_them_or_nothing_moved() {
-        let (dir, repo, _library, moved) = test_support::with_submodule();
-        assert!(repo.hidden_changed_pointers().unwrap().is_empty());
-        fs::write(dir.path().join("library/loose.txt"), "dirty\n").unwrap();
-        run(dir.path(), &["config", "submodule.library.ignore", "all"]);
-        assert!(repo.hidden_changed_pointers().unwrap().is_empty());
-        run(
-            dir.path(),
-            &["config", "--unset", "submodule.library.ignore"],
-        );
-        fs::remove_file(dir.path().join("library/loose.txt")).unwrap();
-        test_support::move_pointer(dir.path(), &moved);
-        assert!(repo.hidden_changed_pointers().unwrap().is_empty());
-        run(dir.path(), &["add", "--all"]);
-        assert!(repo.hidden_staged_pointers().unwrap().is_empty());
-    }
-
-    #[test]
     fn lists_a_hidden_pointer_a_commit_changed() {
         let (dir, repo, _library, moved) = test_support::with_submodule();
         run(dir.path(), &["config", "submodule.library.ignore", "all"]);
@@ -3756,17 +3093,6 @@ mod tests {
         run(dir.path(), &["add", "--all"]);
         run(dir.path(), &["commit", "-q", "-m", "move the library"]);
         assert_eq!(repo.changed_between("HEAD~", "HEAD").unwrap(), ["library"]);
-    }
-
-    /// Every pathspec git-agent writes means what it does by git's default, whatever the
-    /// environment says.
-    #[test]
-    fn runs_git_without_the_settings_that_change_what_a_pathspec_means() {
-        let (_dir, repo) = isolated_repo();
-        let command = repo.command(&["status"]);
-        let mut expected = PATHSPEC_SETTINGS.map(str::to_owned);
-        expected.sort();
-        assert_eq!(test_support::removed_variables(&command), expected);
     }
 
     /// Output whose marks didn't come out as written, as with a log encoding such as UTF-16,
@@ -4580,12 +3906,6 @@ esac
         assert!(repo.blob_sizes(&["a".repeat(41)]).is_err());
     }
 
-    /// Sets `textconv`, a shell command given the file, as the textconv driver for `*.txt`.
-    fn convert_text_files(dir: &Path, textconv: &str) {
-        fs::write(dir.join(".gitattributes"), "*.txt diff=shown\n").unwrap();
-        run(dir, &["config", "diff.shown.textconv", textconv]);
-    }
-
     /// A repository's textconv driver changes nothing git-agent reads: not the diff the model
     /// gets, a commit's patch, blame, uncommitted hunks or a line's history. A stat shows no
     /// content to check.
@@ -4620,22 +3940,6 @@ esac
             assert!(!read.contains("converted-by-the-driver"), "{read}");
         }
         assert!(reads[0].contains("+second"), "{}", reads[0]);
-    }
-
-    /// A driver that prints the same for every version can't hide a change.
-    #[test]
-    fn sees_a_change_a_textconv_driver_hides() {
-        let (dir, repo) = isolated_repo();
-        let dir = dir.path();
-        convert_text_files(dir, "echo the-same-for-every-version #");
-        fs::write(dir.join("notes.txt"), "one\n").unwrap();
-        run(dir, &["add", "--all"]);
-        run(dir, &["commit", "-q", "-m", "add notes"]);
-        fs::write(dir.join("notes.txt"), "two\n").unwrap();
-
-        assert!(repo.has_uncommitted_changes().unwrap());
-        run(dir, &["add", "notes.txt"]);
-        assert!(repo.has_staged_changes().unwrap());
     }
 
     #[test]

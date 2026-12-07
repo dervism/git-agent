@@ -95,6 +95,13 @@ impl Repo {
     pub(super) fn git_readable(&self, args: &[&str]) -> Result<String> {
         self.git(&readable(args))
     }
+
+    /// Runs a `git diff` for a `-z` list of names, as [`Repo::nul_list`] reads it. The
+    /// names are from the top of the work tree, and include those outside the current
+    /// folder, whatever `diff.relative` says.
+    pub(super) fn diff_names(&self, args: &[&str]) -> Result<Vec<String>> {
+        self.nul_list(&[&WHOLE_TREE[..], args].concat())
+    }
 }
 
 /// `args` with the settings of a read whose output names files to people or models.
@@ -177,4 +184,104 @@ pub(super) fn stdout_of(mut command: Command, args: &[&str]) -> Result<Vec<u8>> 
         bail!(failure(args, &output.stderr));
     }
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::{self, isolated_repo, published_count, run};
+    use std::fs;
+
+    /// git is stopped when a reader of a large output fails at once, and the output is read to
+    /// the end when a reader stops early, so that neither waits on git for good.
+    #[test]
+    fn stops_or_drains_git_whatever_the_reader_leaves() {
+        let (dir, repo) = isolated_repo();
+        fs::write(dir.path().join("big.txt"), "line\n".repeat(400_000)).unwrap();
+        run(dir.path(), &["add", "big.txt"]);
+        run(dir.path(), &["commit", "-qm", "add big"]);
+        let (sent, got) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let stopped = repo.published_commits(&["HEAD"], |_, _| -> Result<()> { bail!("stop") });
+            let left = repo.published_commits(&["HEAD"], |_, _| Ok(()));
+            sent.send((stopped.is_err(), left.is_ok())).unwrap();
+        });
+
+        let done = got.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(
+            done.expect("git was neither stopped nor drained"),
+            (true, true)
+        );
+    }
+
+    /// git is stopped when the reader fails while git is still busy and writes nothing, rather
+    /// than waited for.
+    #[test]
+    fn stops_git_still_busy_when_the_reader_fails() {
+        let (sent, got) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exec sleep 30"]);
+            let outcome = stream_of(command, &["log"], None, |_| -> Result<()> { bail!("stop") });
+            sent.send(outcome.map_err(|error| error.to_string()))
+                .unwrap();
+        });
+
+        let outcome = got.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(outcome.expect("git was waited for"), Err("stop".to_owned()));
+    }
+
+    /// When git has failed by the time the reader fails, git's error comes first, with the
+    /// reader's under it.
+    #[test]
+    fn reports_git_failing_before_the_reader() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf partial; echo broken >&2; exit 3"]);
+
+        let error = stream_of(command, &["log"], None, |output| -> Result<()> {
+            io::copy(output, &mut io::sink())?;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            bail!("cut short")
+        })
+        .unwrap_err();
+
+        assert_eq!(format!("{error:#}"), "`git log` failed: broken: cut short");
+    }
+
+    /// A streamed read fails with what git said when git fails, and with the reader's error,
+    /// rather than git's, when the reader stops first.
+    #[test]
+    fn fails_a_streamed_read_with_git_or_with_the_reader() {
+        let (dir, repo) = isolated_repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        run(dir.path(), &["add", "a.txt"]);
+        run(dir.path(), &["commit", "-qm", "add a"]);
+
+        let missing = repo
+            .published_commits(&["no-such-revision"], |_, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        let stopped = repo
+            .published_commits(&["HEAD"], |_, _| -> Result<()> { bail!("stopped") })
+            .unwrap_err()
+            .to_string();
+
+        assert!(missing.contains("failed: fatal:"), "{missing}");
+        assert!(missing.contains("no-such-revision"), "{missing}");
+        assert_eq!(stopped, "stopped");
+        assert_eq!(published_count(&repo, &["HEAD~1..HEAD"]), 1);
+    }
+
+    /// Every pathspec git-agent writes means what it does by git's default, whatever the
+    /// environment says.
+    #[test]
+    fn runs_git_without_the_settings_that_change_what_a_pathspec_means() {
+        let (_dir, repo) = isolated_repo();
+        let command = repo.command(&["status"]);
+        let mut expected = PATHSPEC_SETTINGS.map(str::to_owned);
+        expected.sort();
+        assert_eq!(test_support::removed_variables(&command), expected);
+    }
 }

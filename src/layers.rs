@@ -988,6 +988,7 @@ mod tests {
         let expected = [
             "config/write.rs",
             "git.rs",
+            "git/published.rs",
             "main.rs",
             "menu.rs",
             "review/editor.rs",

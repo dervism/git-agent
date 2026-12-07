@@ -2,8 +2,9 @@
 //! what a commit, and the hooks it runs, made.
 
 use super::commit_id::object_hash;
+use super::log::{LogMarks, UNREADABLE_LOG};
 use super::run::stream_of;
-use super::{CommitId, LogMarks, Repo, UNREADABLE_LOG};
+use super::{CommitId, Repo};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

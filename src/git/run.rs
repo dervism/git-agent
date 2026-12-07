@@ -1,12 +1,26 @@
-//! Running git: its command for this repository, and the runners on it, for git's output as
-//! text or bytes, a list of names, input on its standard input, or its output as it streams.
+//! Running git: its command for this repository and for a read for the secret checks, and the
+//! runners on it, for git's output as text or bytes, a list of names, input on its standard input,
+//! or its output as it streams.
 
 use super::{
     NO_HOOKS, PATHSPEC_SETTINGS, READABLE_NAMES, Repo, UTF8_LOGS, WHOLE_TREE, failure, lossless,
+    without_grafts,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+
+/// What the reads for the secret checks add to a readable read: the objects as they are,
+/// rather than as `git replace` shows them, a blank context line as git prints it by default,
+/// so that line numbers come out right, and git's default size above which a file counts as
+/// binary.
+pub(super) const PUBLISHED_SETTINGS: [&str; 5] = [
+    "--no-replace-objects",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "core.bigFileThreshold=512m",
+];
 
 impl Repo {
     pub(super) fn command(&self, args: &[&str]) -> Command {
@@ -112,6 +126,14 @@ impl Repo {
             .stderr(Stdio::null())
             .spawn()
             .context("failed to run git; is it installed?")
+    }
+
+    /// git with `args` for a read for the secret checks, and the arguments in full.
+    pub(super) fn published_command<'a>(&self, args: &[&'a str]) -> (Command, Vec<&'a str>) {
+        let args = readable(&[&PUBLISHED_SETTINGS[..], args].concat());
+        let mut command = self.command(&args);
+        without_grafts(&mut command);
+        (command, args)
     }
 }
 

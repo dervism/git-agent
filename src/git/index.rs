@@ -156,6 +156,24 @@ impl Repo {
             &lossless::to_bytes(patch),
         )
     }
+
+    /// Moved submodule pointers in the work tree that `git commit --all` commits though
+    /// `git diff` doesn't show them. That's so for `submodule.<name>.ignore=all`, and not
+    /// for `diff.ignoreSubmodules=all`, under which `git commit --all` leaves them out.
+    pub fn hidden_changed_pointers(&self) -> Result<Vec<String>> {
+        let moved = self.changed_in_work_tree()?;
+        let shown = self.diff_names(&[
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "diff",
+            "--name-only",
+            "-z",
+        ])?;
+        Ok(moved
+            .into_iter()
+            .filter(|path| !shown.contains(path))
+            .collect())
+    }
 }
 
 /// Reads `git diff --raw -z --no-renames`, split at its NULs, into entries: each is a header

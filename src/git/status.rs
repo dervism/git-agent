@@ -1,8 +1,8 @@
 //! What the work tree and the index hold: ignored and untracked files, staged and unmerged
 //! paths, an operation in progress, and whether anything changed.
 
-use super::{Repo, Scope, WHOLE_TREE, lossless, nul_joined};
-use anyhow::{Context, Result, bail};
+use super::{Repo, Scope, lossless, nul_joined};
+use anyhow::Result;
 
 impl Repo {
     /// Those of `paths` that git ignores, by every `.gitignore` and exclude file there is.
@@ -26,28 +26,6 @@ impl Repo {
     /// The paths that are staged, also before the first commit.
     pub fn staged_paths(&self) -> Result<Vec<String>> {
         self.diff_names(&["diff", "--cached", "--name-only", "-z", "--no-renames"])
-    }
-
-    pub(super) fn has_diff(&self, args: &[&str]) -> Result<bool> {
-        let output = self
-            .command(
-                &[
-                    &WHOLE_TREE[..],
-                    &["diff", "--quiet", "--no-ext-diff", "--no-textconv"],
-                ]
-                .concat(),
-            )
-            .args(args)
-            .output()
-            .context("failed to run git; is it installed?")?;
-        match output.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => bail!(
-                "`git diff` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }
     }
 
     /// The untracked files that no ignore rule covers, each file listed on its
@@ -101,24 +79,6 @@ impl Repo {
             "--ignore-submodules=dirty",
             "--diff-filter=M",
         ])
-    }
-
-    /// Moved submodule pointers in the work tree that `git commit --all` commits though
-    /// `git diff` doesn't show them. That's so for `submodule.<name>.ignore=all`, and not
-    /// for `diff.ignoreSubmodules=all`, under which `git commit --all` leaves them out.
-    pub fn hidden_changed_pointers(&self) -> Result<Vec<String>> {
-        let moved = self.changed_in_work_tree()?;
-        let shown = self.diff_names(&[
-            "-c",
-            "diff.ignoreSubmodules=none",
-            "diff",
-            "--name-only",
-            "-z",
-        ])?;
-        Ok(moved
-            .into_iter()
-            .filter(|path| !shown.contains(path))
-            .collect())
     }
 
     pub fn has_staged_changes(&self) -> Result<bool> {

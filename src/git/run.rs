@@ -135,6 +135,28 @@ impl Repo {
         without_grafts(&mut command);
         (command, args)
     }
+
+    pub(super) fn has_diff(&self, args: &[&str]) -> Result<bool> {
+        let output = self
+            .command(
+                &[
+                    &WHOLE_TREE[..],
+                    &["diff", "--quiet", "--no-ext-diff", "--no-textconv"],
+                ]
+                .concat(),
+            )
+            .args(args)
+            .output()
+            .context("failed to run git; is it installed?")?;
+        match output.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!(
+                "`git diff` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    }
 }
 
 /// `args` with the settings of a read whose output names files to people or models.

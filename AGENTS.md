@@ -112,7 +112,8 @@ The steps the features share:
 | `staging/untracked.rs` | The check of untracked files before `--all` stages them. |
 | `delivery.rs` | Committing and pushing: the steps that record and publish what the user accepted. |
 | `secrets.rs` | The secret checks: refusing or warning when a commit, a push or a pull request would add secrets. |
-| `secrets/finding.rs` | What a scan finds and where (`Finding`, `Place`), as the scans, the checks and the flows name it, and when a finding listed before holds a later one. |
+| `secrets/finding.rs` | What a scan finds and where (`Finding`, `Place`), as the scans, the checks and the flows name it. |
+| `secrets/finding/held.rs` | When a finding or a file listed before holds a later one: the identities they're looked up by, and `Earlier`, what an earlier check found. |
 | `secrets/checks.rs` | What a run's checks go by (`Checks`): the setting, and what the checks of commits found, which the push doesn't list again. |
 | `secrets/listing.rs` | How the checks list what they found: every finding by its place and line, past ten in a place on one line, and every file too large to check. |
 | `secrets/fingerprint.rs` | Fingerprints of secrets and lines: a keyed hash, with one key for the run that is never shown. |

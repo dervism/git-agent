@@ -1,8 +1,10 @@
 //! git's settings, read as git reads them: the value of one, every value of one, or the values of
-//! a few in the order git reads them, and a value read as git reads a boolean.
+//! a few in the order git reads them, a value read as git reads a boolean, and where the user's
+//! attributes file is.
 
 use super::{Repo, failure};
 use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
 
 impl Repo {
     /// The value of the setting `key`, or `None` when it isn't set. A setting git can't read
@@ -50,6 +52,18 @@ impl Repo {
             Some(1) => Ok(None),
             _ => bail!(failure(&args, &output.stderr)),
         }
+    }
+
+    /// The user's attributes file: `core.attributesFile`, else git's default.
+    pub(super) fn user_attributes(&self) -> Option<PathBuf> {
+        if let Ok(path) = self.git(&["config", "--path", "--get", "core.attributesFile"]) {
+            return Some(PathBuf::from(path.trim()));
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
+        Some(config.join("git/attributes"))
     }
 }
 

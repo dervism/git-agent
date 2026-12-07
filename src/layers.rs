@@ -987,7 +987,7 @@ mod tests {
         ];
         let expected = [
             "config/write.rs",
-            "git.rs",
+            "git/blame.rs",
             "git/commit.rs",
             "git/published.rs",
             "git/rewrite.rs",

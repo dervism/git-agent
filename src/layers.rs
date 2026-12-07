@@ -988,7 +988,9 @@ mod tests {
         let expected = [
             "config/write.rs",
             "git.rs",
+            "git/commit.rs",
             "git/published.rs",
+            "git/rewrite.rs",
             "main.rs",
             "menu.rs",
             "review/editor.rs",
@@ -1195,6 +1197,9 @@ mod tests {
         );
         let allowed = [
             "git.rs",
+            "git/commit.rs",
+            "git/editor.rs",
+            "git/rewrite.rs",
             "git/run.rs",
             "git/worktree.rs",
             "github.rs",

@@ -221,10 +221,10 @@ Some tests are ignored:
   ignored there, and CI runs them on Linux:
   `split::signals::tests::signals_end_the_program_after_a_check_while_it_waits`,
   `cli::tests::environment_variables_are_used_but_not_saved` and
-  `git::tests::rewrites_in_its_worktree_with_git_dir_and_work_tree_set`. The copy runs a helper
-  that is ignored everywhere and does nothing on its own: `split::signals::tests::helper`,
-  `cli::tests::environment_helper` and `git::tests::rewrite_helper`. On macOS, run the three by
-  hand with `cargo test -- --ignored --exact` and their names.
+  `git::rewrite::tests::rewrites_in_its_worktree_with_git_dir_and_work_tree_set`. The copy runs a
+  helper that is ignored everywhere and does nothing on its own: `split::signals::tests::helper`,
+  `cli::tests::environment_helper` and `git::rewrite::tests::rewrite_helper`. On macOS, run the
+  three by hand with `cargo test -- --ignored --exact` and their names.
 
 The layer tests in `src/layers.rs` check the source as a whole:
 

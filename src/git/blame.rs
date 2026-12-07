@@ -1,6 +1,6 @@
-//! What `git agent why` reads of a file: the blame of its lines, the hunks not committed yet, the
-//! history of a range of lines, whether HEAD has it and the filter it is stored through, and the
-//! attributes that tell git where functions start.
+//! Where a file's lines come from: their blame, the hunks not committed yet, the history of a range
+//! of lines, whether HEAD has the file and the filter it is stored through, and the attributes that
+//! tell git where functions start.
 
 use super::Repo;
 use super::log::{LogMarks, MarkedLog};

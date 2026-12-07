@@ -238,6 +238,9 @@ impl Repo {
     }
 }
 
+/// `patch` without what a commit can't hold: that a submodule has uncommitted work
+/// of its own, which git writes as `-dirty` after its commit. The patch stays as
+/// git wrote it otherwise, which respects the user's settings for submodules.
 fn without_dirty_submodules(patch: &str) -> String {
     split_files(patch)
         .into_iter()

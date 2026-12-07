@@ -1,6 +1,6 @@
 //! Running git: its command for this repository and for a read for the secret checks, and the
 //! runners on it, for git's output as text or bytes, a list of names, input on its standard input,
-//! or its output as it streams.
+//! its output as it streams, or whether `git diff` finds a difference.
 
 use super::failure::failure;
 use super::{
@@ -137,6 +137,8 @@ impl Repo {
         (command, args)
     }
 
+    /// Whether `git diff` with `args` finds a difference, by its exit status: 1 says it does and 0
+    /// that it doesn't. Any other status is a failure, with git's error.
     pub(super) fn has_diff(&self, args: &[&str]) -> Result<bool> {
         let output = self
             .command(

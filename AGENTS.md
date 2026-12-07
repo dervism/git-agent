@@ -141,7 +141,7 @@ The core:
 | Module | What it does |
 | --- | --- |
 | `git.rs` | The wrapper around the `git` command line: `Repo`, what each git runs with (the index, hooks and attributes), and the settings, pathspecs and revisions the modules below share. |
-| `git/run.rs` | Running git: its command for this repository and for a read for the secret checks, and the runners on it, for git's output as text or bytes, a list of names, input on its stdin, or its output as it comes. |
+| `git/run.rs` | Running git: its command for this repository and for a read for the secret checks, and the runners on it, for git's output as text or bytes, a list of names, input on its stdin, its output as it comes, or whether `git diff` finds a difference. |
 | `git/status.rs` | What the work tree and the index hold: ignored and untracked files, staged and unmerged paths, an operation in progress, and whether anything changed. |
 | `git/index.rs` | The index: staging and unstaging, its trees, patches applied to it, and the submodule pointers a diff hides. |
 | `git/diff.rs` | What changed, as git's diffs show it (`Scope`, `Changes`), and git's diff text cut into one part per file, without the header lines that only repeat the first or name blobs. |
@@ -149,12 +149,12 @@ The core:
 | `git/published.rs` | What a commit or a push publishes, read for the secret checks, whatever the user's settings say. |
 | `git/blob.rs` | Blobs: their sizes, and their content read as git streams it, so a large one needn't be held whole, and many small ones read through one git. |
 | `git/commit.rs` | Making a commit, with what git and its hooks say passed on, HEAD's commit, and a commit undone while its branch is still at it. |
-| `git/rewrite.rs` | Rewriting commits: a rebase from tidy's todo list in a temporary worktree, the git it needs to fold, and moving HEAD to the new tip. |
+| `git/rewrite.rs` | Rewriting commits: a rebase from a `git rebase -i` todo list in a temporary worktree, the git a fold needs, and moving HEAD to the new tip. |
 | `git/editor.rs` | Opening a file in the editor git would use. |
 | `git/branches.rs` | Branches: the one HEAD is on, which names are branches or could be, and a new branch that takes the changes along. |
 | `git/remote.rs` | Where a push goes and what's there: the remotes, their URLs and fetches, where a bare `git push` would send the branch (`Destination`), what each place has already, and the default base. |
 | `git/push.rs` | Pushing a branch: what came in from upstream and the rebase onto it, a push of one checked commit, and the upstream a first push sets. |
-| `git/blame.rs` | What `git agent why` reads of a file: blame, uncommitted hunks, a range of lines' history, its filter, and the attributes that find functions. |
+| `git/blame.rs` | Where a file's lines come from: blame, uncommitted hunks, a range of lines' history, the file's filter, and the attributes that find functions. |
 | `git/names.rs` | How git writes file names, and the readable form git-agent shows them in. |
 | `git/lossless.rs` | Text that holds any bytes, so a patch of a file that isn't UTF-8 reaches `git apply` unchanged. |
 | `git/settings.rs` | git's settings, read as git reads them, booleans included, and where the user's attributes file is. |

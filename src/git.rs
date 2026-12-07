@@ -15,6 +15,7 @@ mod tips;
 pub mod worktree;
 
 pub use commit_id::CommitId;
+pub use diff::{Changes, Scope};
 pub use index::IndexEntry;
 pub use push::Destination;
 pub use tips::{CommitMade, MovedRef, Tips};
@@ -23,12 +24,11 @@ use crate::safe_text::{one_line, without_styles};
 use crate::temp::PrivateDir;
 use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
-use blob::{Blob, BlobBatch};
+use commit_id::object_hash;
 use failure::failure;
 pub(crate) use failure::without_credentials;
 use run::{readable, stream_of};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -37,23 +37,6 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use worktree::TempWorktree;
-
-/// Which changes the message describes, and therefore what gets committed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// The index, committed with `git commit`.
-    Staged,
-    /// Nothing is staged: all changes to tracked files, committed with `git commit --all`.
-    Tracked,
-}
-
-#[derive(Debug)]
-pub struct Changes {
-    /// `git diff --stat` for every changed file, including excluded ones.
-    pub stat: String,
-    /// The diff, without excluded files.
-    pub diff: String,
-}
 
 /// A commit on a branch.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,10 +116,6 @@ const FUNCTION_DRIVERS: &str = "\
 /// user's setting is. It's passed per command, because `-c` values also reach
 /// `git commit` hooks.
 const READABLE_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
-
-/// For a patch that goes back to `git apply` after being read as text: a name
-/// that isn't valid UTF-8 only survives that in git's ASCII quoting.
-const QUOTED_NAMES: [&str; 2] = ["-c", "core.quotePath=true"];
 
 /// Makes `git diff` and `git log` cover the whole work tree, and name paths from its
 /// top, whatever `diff.relative` says. Like [`READABLE_NAMES`], it's passed to each read
@@ -329,167 +308,10 @@ impl Repo {
         Ok(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
     }
 
-    /// The changes to describe and how to commit them, or `None` if there are
-    /// no staged or tracked changes.
-    pub fn changes(&self, exclude: &[String]) -> Result<Option<(Scope, Changes)>> {
-        let scope = if self.has_diff(&["--cached"])? {
-            Scope::Staged
-        } else if self.has_diff(&[])? {
-            Scope::Tracked
-        } else {
-            return Ok(None);
-        };
-        let options: &[&str] = match scope {
-            Scope::Staged => &["--cached"],
-            Scope::Tracked => &[],
-        };
-        Ok(Some((scope, self.diff(options, &[], exclude)?)))
-    }
-
-    /// The changes in `scope` as a patch that `git apply` can replay: with
-    /// binary files, and with fixed prefixes and context, whatever the user's
-    /// diff settings are. Bytes that aren't valid UTF-8 stay in it, in the form
-    /// [`lossless`] describes, which [`Repo::apply_to_index`] takes.
-    pub fn patch(&self, scope: Scope) -> Result<String> {
-        let mut args = [&QUOTED_NAMES[..], &WHOLE_TREE].concat();
-        args.extend([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--binary",
-            "--unified=3",
-            "--find-renames",
-            "--submodule=short",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ]);
-        if scope == Scope::Staged {
-            args.push("--cached");
-        }
-        let patch = lossless::to_text(&self.git_bytes(&args)?);
-        Ok(without_dirty_submodules(&patch))
-    }
-
-    /// The paths in `scope` whose diffs aren't left out by `exclude`, in the
-    /// form [`names::of_diff`] gives. A renamed file is named by its new path.
-    pub fn included_paths(&self, scope: Scope, exclude: &[String]) -> Result<HashSet<String>> {
-        let excludes = exclude_pathspecs(exclude);
-        let mut args = [
-            &WHOLE_TREE[..],
-            &["diff", "--name-only", "--find-renames", "-z"],
-        ]
-        .concat();
-        if scope == Scope::Staged {
-            args.push("--cached");
-        }
-        args.extend(["--", ":/"]);
-        args.extend(excludes.iter().map(String::as_str));
-        let names = self.git(&args)?;
-        Ok(names
-            .split('\0')
-            .filter(|name| !name.is_empty())
-            .map(names::shown)
-            .collect())
-    }
-
-    /// Which of `candidates`, names of files without their folders in the form
-    /// [`names::shown`] gives, are names of files HEAD holds. Nothing is read when there are no
-    /// candidates, and what is read isn't held: the names go by one at a time.
-    pub fn names_in_head(&self, candidates: &HashSet<String>) -> Result<HashSet<String>> {
-        if candidates.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let args = ["ls-tree", "-r", "--full-tree", "--name-only", "-z", "HEAD"];
-        stream_of(self.command(&args), &args, None, |output| {
-            let mut found = HashSet::new();
-            let mut path = Vec::new();
-            while output.read_until(0, &mut path)? > 0 {
-                found.extend(names::candidate_in_listing(&path, candidates));
-                path.clear();
-            }
-            Ok(found)
-        })
-    }
-
-    /// The paths `commit` changes, with both paths of a rename: against its first parent, or
-    /// all of them for a first commit.
-    pub fn files_of(&self, commit: &CommitId) -> Result<Vec<String>> {
-        let options = [
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--no-commit-id",
-            "--root",
-        ];
-        self.nul_list(&with_revisions(&options, &[commit.full()])?)
-    }
-
-    /// The changes of each of `commits`, one after another: its stat and its diff against its first
-    /// parent, or against the empty tree for a first commit, without the diffs of files matching
-    /// `exclude`.
-    pub fn changes_of(&self, commits: &[&CommitId], exclude: &[String]) -> Result<Changes> {
-        let empty = Changes {
-            stat: String::new(),
-            diff: String::new(),
-        };
-        commits.iter().try_fold(empty, |mut changes, commit| {
-            let parent = match self.parents(commit.full())?.into_iter().next() {
-                Some(parent) => parent,
-                None => self.empty_tree()?,
-            };
-            let part = self.changes_between(&[&parent, commit.full()], exclude)?;
-            changes.stat.push_str(&part.stat);
-            changes.diff.push_str(&part.diff);
-            Ok(changes)
-        })
-    }
-
-    /// The paths that differ between two commits or trees, with both paths of a rename,
-    /// and submodules whatever their `ignore` setting says.
-    pub fn changed_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
-        self.nul_list(&[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--no-commit-id",
-            "--ignore-submodules=none",
-            from,
-            to,
-        ])
-    }
-
     /// The last `count` commits as `<hash> <subject>` lines, newest first.
     pub fn recent_commits(&self, count: usize) -> Result<Vec<String>> {
         let log = self.git(&["log", "--format=%h %s", &format!("--max-count={count}")])?;
         Ok(log.lines().map(one_line).collect())
-    }
-
-    /// The changes HEAD makes since it branched off `base`.
-    pub fn branch_changes(&self, base: &str, exclude: &[String]) -> Result<Changes> {
-        self.diff(&[], &[&format!("{base}...HEAD")], exclude)
-    }
-
-    /// The changes `git diff` shows with `options` (e.g. `--cached`) for `revisions`, without the
-    /// diffs of files matching `exclude`.
-    fn diff(&self, options: &[&str], revisions: &[&str], exclude: &[String]) -> Result<Changes> {
-        let base = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
-        let stat_options = [&base[..], options, &["--stat=120"]].concat();
-        let stat = self.git_readable(&with_revisions(&stat_options, revisions)?)?;
-
-        let excludes = exclude_pathspecs(exclude);
-        // A deleted file's old content says little about the change; its name is enough.
-        let diff_options = [&base[..], options, &["--irreversible-delete"]].concat();
-        let mut diff_args = with_revisions(&diff_options, revisions)?;
-        diff_args.push(":/");
-        diff_args.extend(excludes.iter().map(String::as_str));
-        let diff = self.git_readable(&diff_args)?;
-
-        Ok(Changes { stat, diff })
     }
 
     /// The commits in `range` (`git log` arguments, e.g. `main..HEAD`) with
@@ -650,12 +472,6 @@ impl Repo {
             .collect()
     }
 
-    /// The changes between two commits, or what `git diff` shows for a range
-    /// such as `main...feature`, without the diffs of files matching `exclude`.
-    pub fn changes_between(&self, revisions: &[&str], exclude: &[String]) -> Result<Changes> {
-        self.diff(&[], revisions, exclude)
-    }
-
     /// The full hash of the commit `revision` names, or `None` if it names none.
     pub fn resolve(&self, revision: &str) -> Result<Option<String>> {
         if revision.starts_with('-') {
@@ -675,77 +491,6 @@ impl Repo {
         let options = ["rev-list", "--parents", "--max-count=1"];
         let line = self.git(&with_revisions(&options, &[commit])?)?;
         Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
-    }
-
-    /// The sizes in bytes of the blobs `hashes`, as they are rather than as a replacement shows
-    /// them, read by one `git cat-file`. Fails on one that is missing or isn't a blob.
-    pub fn blob_sizes(&self, hashes: &[String]) -> Result<HashMap<String, u64>> {
-        let input: String = hashes
-            .iter()
-            .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
-            .collect::<Result<_>>()?;
-        let args = ["--no-replace-objects", "cat-file", "--batch-check"];
-        let output = self.git_with_input_and_output(&args, input.as_bytes(), &[0])?;
-        let output = String::from_utf8_lossy(&output);
-        let headers: Vec<&str> = output.lines().collect();
-        anyhow::ensure!(
-            headers.len() == hashes.len(),
-            "git gave {} sizes for {} blobs",
-            headers.len(),
-            hashes.len()
-        );
-        hashes
-            .iter()
-            .zip(headers)
-            .map(|(hash, header)| {
-                let size = blob::size_in(hash, header)
-                    .with_context(|| format!("git couldn't read the blob {hash}: {header}"))?;
-                Ok((hash.clone(), size))
-            })
-            .collect()
-    }
-
-    /// A reader of whole blobs, one after another through one `git cat-file`, as they are rather
-    /// than as a replacement shows them.
-    pub fn blob_batch(&self) -> Result<BlobBatch> {
-        let mark = random_hex();
-        let format = format!("--batch=%(objectname) %(objecttype) %(objectsize) {mark}");
-        let child = self
-            .command(&[
-                "-c",
-                "core.bigFileThreshold=16m",
-                "--no-replace-objects",
-                "cat-file",
-                &format,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to run git; is it installed?")?;
-        Ok(BlobBatch::new(child, mark)?)
-    }
-
-    /// The content of the blob `hash`, as it is rather than as a replacement shows it, read as
-    /// git writes it.
-    pub fn open_blob(&self, hash: &str) -> Result<Blob> {
-        let hash = object_hash(hash)?;
-        // A blob over git's big-file threshold is streamed rather than inflated whole first.
-        let child = self
-            .command(&[
-                "-c",
-                "core.bigFileThreshold=16m",
-                "--no-replace-objects",
-                "cat-file",
-                "blob",
-                hash,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to run git; is it installed?")?;
-        Ok(Blob::new(child, hash)?)
     }
 
     /// The hash of the empty tree, which a first commit is compared with.
@@ -1503,25 +1248,6 @@ fn nul_joined(paths: &[String]) -> Vec<u8> {
         .collect()
 }
 
-fn without_dirty_submodules(patch: &str) -> String {
-    diff::split_files(patch)
-        .into_iter()
-        .filter_map(without_dirty_submodule)
-        .collect()
-}
-
-/// The part of a patch about one file, without `-dirty` if it's a submodule, or
-/// `None` if that's all that changed.
-fn without_dirty_submodule(file: &str) -> Option<String> {
-    let line_after = |start: &str| file.lines().find_map(|line| line.strip_prefix(start));
-    let is_submodule = line_after("index ").is_none_or(|index| index.ends_with(" 160000"));
-    let new = line_after("+Subproject commit ").filter(|_| is_submodule);
-    let Some((new, commit)) = new.and_then(|new| Some((new, new.strip_suffix("-dirty")?))) else {
-        return Some(file.to_owned());
-    };
-    (line_after("-Subproject commit ") != Some(commit)).then(|| file.replace(new, commit))
-}
-
 /// The marks `git log` writes before each commit and between its fields: the bytes 0x1e and
 /// 0x1f, each followed by a random value drawn for the read. A commit message can hold those
 /// bytes, but not the value, so it can't forge a record or a field.
@@ -1706,16 +1432,6 @@ fn with_revisions<'a>(options: &[&'a str], revisions: &[&'a str]) -> Result<Vec<
         bail!("git-agent won't pass {dashed:?} to git as a revision");
     }
     Ok([options, &["--end-of-options"], revisions, &["--"]].concat())
-}
-
-/// `hash`, if it is an object's full hash: 40 or 64 hex digits, so it can't be taken for an
-/// option or a revision.
-fn object_hash(hash: &str) -> Result<&str> {
-    if [40, 64].contains(&hash.len()) && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(hash)
-    } else {
-        bail!("git-agent read {hash:?} where a full object hash belongs")
-    }
 }
 
 /// The commit a record of [`Repo::commits`]'s log holds: its hashes, author, date, subject and
@@ -2048,13 +1764,21 @@ pub mod test_support {
         fs::write(dir.join(".gitattributes"), "*.txt diff=shown\n").unwrap();
         run(dir, &["config", "diff.shown.textconv", textconv]);
     }
+
+    /// Commits a file with Norwegian letters in its name, then changes it.
+    pub fn change_norwegian_file(dir: &Path) {
+        fs::write(dir.join("Kjøre.txt"), "en\n").unwrap();
+        run(dir, &["add", "--all"]);
+        run(dir, &["commit", "-q", "-m", "add the file"]);
+        fs::write(dir.join("Kjøre.txt"), "to\n").unwrap();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        add_remote, commit_elsewhere, convert_text_files, git_is_at_least, hook, isolate,
-        isolated_repo, log, published_count, push, run,
+        add_remote, change_norwegian_file, commit_elsewhere, convert_text_files, git_is_at_least,
+        hook, isolated_repo, published_count, push, run,
     };
     use super::*;
     use std::cell::Cell;
@@ -2127,78 +1851,10 @@ mod tests {
         );
     }
 
-    /// Commits a file with Norwegian letters in its name, then changes it.
-    fn change_norwegian_file(dir: &Path) {
-        fs::write(dir.join("Kjøre.txt"), "en\n").unwrap();
-        run(dir, &["add", "--all"]);
-        run(dir, &["commit", "-q", "-m", "add the file"]);
-        fs::write(dir.join("Kjøre.txt"), "to\n").unwrap();
-    }
-
     #[test]
     fn rejects_non_repository() {
         let dir = TempDir::new().unwrap();
         assert!(Repo::open(dir.path()).is_err());
-    }
-
-    #[test]
-    fn no_changes() {
-        let (_dir, repo) = isolated_repo();
-        assert!(repo.changes(&[]).unwrap().is_none());
-    }
-
-    #[test]
-    fn unstaged_changes_are_committed_with_all() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
-        fs::write(dir.path().join("new.rs"), "fn c() {}\n").unwrap();
-
-        let (scope, changes) = repo.changes(&[]).unwrap().unwrap();
-        assert_eq!(scope, Scope::Tracked);
-        assert!(changes.diff.contains("+fn b() {}"));
-        assert_eq!(repo.untracked_count().unwrap(), 1);
-
-        repo.commit("fix: rename a to b", scope, &[], &[]).unwrap();
-        assert_eq!(log(&repo).trim(), "fix: rename a to b");
-        assert!(repo.changes(&[]).unwrap().is_none());
-        assert!(!repo.git_path("GIT_AGENT_MSG").unwrap().exists());
-    }
-
-    #[test]
-    fn staged_changes_take_priority() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
-        fs::write(dir.path().join("staged.rs"), "fn s() {}\n").unwrap();
-        repo.git(&["add", "staged.rs"]).unwrap();
-
-        let (scope, changes) = repo.changes(&[]).unwrap().unwrap();
-        assert_eq!(scope, Scope::Staged);
-        assert!(changes.diff.contains("staged.rs"));
-        assert!(!changes.diff.contains("lib.rs"));
-    }
-
-    #[test]
-    fn excluded_files_are_listed_but_not_diffed() {
-        let (dir, repo) = isolated_repo();
-        fs::create_dir(dir.path().join("sub")).unwrap();
-        fs::write(dir.path().join("sub/Cargo.lock"), "lock\n").unwrap();
-        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
-        repo.stage_all_except(&[]).unwrap();
-
-        let (_, changes) = repo.changes(&["Cargo.lock".into()]).unwrap().unwrap();
-        assert!(changes.stat.contains("sub/Cargo.lock"));
-        assert!(!changes.diff.contains("Cargo.lock"));
-        assert!(changes.diff.contains("main.rs"));
-    }
-
-    #[test]
-    fn deleted_files_show_only_their_name() {
-        let (dir, repo) = isolated_repo();
-        fs::remove_file(dir.path().join("lib.rs")).unwrap();
-
-        let (_, changes) = repo.changes(&[]).unwrap().unwrap();
-        assert!(changes.diff.contains("deleted file"));
-        assert!(!changes.diff.contains("fn a()"));
     }
 
     #[test]
@@ -2556,83 +2212,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_patch_in_ascii_whatever_the_setting_is() {
-        for setting in [None, Some("true"), Some("false")] {
-            let (dir, repo) = isolated_repo();
-            if let Some(setting) = setting {
-                run(dir.path(), &["config", "core.quotePath", setting]);
-            }
-            change_norwegian_file(dir.path());
-            let patch = repo.patch(Scope::Tracked).unwrap();
-            assert!(
-                patch.starts_with("diff --git \"a/Kj\\303\\270re.txt\" \"b/Kj\\303\\270re.txt\""),
-                "{setting:?}: {patch}"
-            );
-        }
-    }
-
-    #[test]
-    fn lists_included_paths_in_the_form_a_parsed_patch_names_them() {
-        let (dir, repo) = isolated_repo();
-        for name in ["Kjøre.txt", "tab\there.txt", "skip.lock"] {
-            fs::write(dir.path().join(name), "en\n").unwrap();
-        }
-        run(dir.path(), &["add", "--all"]);
-        let included = repo
-            .included_paths(Scope::Staged, &["*.lock".to_owned()])
-            .unwrap();
-        let expected = ["Kjøre.txt", "tab\\there.txt"].map(str::to_owned);
-        assert_eq!(included, HashSet::from(expected));
-    }
-
-    #[test]
-    fn finds_the_names_of_the_candidates_among_the_files_in_head() {
-        let (dir, repo) = isolated_repo();
-        fs::create_dir_all(dir.path().join("deep/er")).unwrap();
-        for name in [
-            "Kjøre.txt",
-            "deep/guide.md",
-            "deep/er/guide.md",
-            "deep/er/tab\there.txt",
-        ] {
-            fs::write(dir.path().join(name), "en\n").unwrap();
-        }
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "add files"]);
-        fs::write(dir.path().join("staged.txt"), "en\n").unwrap();
-        run(dir.path(), &["add", "--all"]);
-        let sub = Repo::open(dir.path().join("deep")).unwrap();
-        let candidates: HashSet<String> = [
-            "Kjøre.txt",
-            "guide.md",
-            "tab\\there.txt",
-            "staged.txt",
-            "deep",
-            "er",
-            "new.md",
-        ]
-        .map(str::to_owned)
-        .into();
-        let expected: HashSet<String> = ["Kjøre.txt", "guide.md", "tab\\there.txt"]
-            .map(str::to_owned)
-            .into();
-        for repo in [&repo, &sub] {
-            assert_eq!(repo.names_in_head(&candidates).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn reads_no_names_when_there_are_no_candidates() {
-        let dir = TempDir::new().unwrap();
-        run(dir.path(), &["init", "-q", "--initial-branch", "main"]);
-        let repo = Repo::open(dir.path()).unwrap();
-        assert!(repo.names_in_head(&HashSet::new()).unwrap().is_empty());
-        let candidates = HashSet::from(["guide.md".to_owned()]);
-        let error = repo.names_in_head(&candidates).unwrap_err();
-        assert!(format!("{error:#}").contains("HEAD"), "{error:#}");
-    }
-
-    #[test]
     #[cfg(unix)]
     fn leaves_the_quoting_setting_alone_for_commit_hooks() {
         let (dir, repo) = isolated_repo();
@@ -2652,54 +2231,6 @@ mod tests {
         run(dir.path(), &["add", "lib.rs"]);
         repo.commit("change", Scope::Staged, &[], &[]).unwrap();
         assert!(!fs::read_to_string(seen).unwrap().contains("quotePath"));
-    }
-
-    #[test]
-    fn leaves_only_a_submodules_commit_in_a_patch() {
-        let old = "a".repeat(40);
-        let new = "b".repeat(40);
-        let header = "diff --git a/library b/library\n";
-        let moved = format!(
-            "{header}index aaaaaaa..bbbbbbb 160000\n--- a/library\n+++ b/library\n@@ -1 +1 @@\n\
-             -Subproject commit {old}\n+Subproject commit {new}\n"
-        );
-        let dirty_too = moved.replace(
-            &format!("+Subproject commit {new}"),
-            &format!("+Subproject commit {new}-dirty"),
-        );
-        let only_dirty = format!(
-            "{header}--- a/library\n+++ b/library\n@@ -1 +1 @@\n\
-             -Subproject commit {old}\n+Subproject commit {old}-dirty\n"
-        );
-        let other = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n\
-                     @@ -1 +1 @@\n-a\n+b\n";
-        // A file whose text only looks like this stays as it is.
-        let lookalike = format!(
-            "diff --git a/n.txt b/n.txt\nindex 1..2 100644\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n\
-             -Subproject commit {old}\n+Subproject commit {old}-dirty\n"
-        );
-        assert_eq!(without_dirty_submodules(&moved), moved);
-        assert_eq!(without_dirty_submodules(&dirty_too), moved);
-        assert_eq!(without_dirty_submodules(&only_dirty), "");
-        assert_eq!(without_dirty_submodules(other), other);
-        assert_eq!(without_dirty_submodules(&lookalike), lookalike);
-        assert_eq!(
-            without_dirty_submodules(&format!("{only_dirty}{other}{dirty_too}")),
-            format!("{other}{moved}")
-        );
-        assert_eq!(without_dirty_submodules(""), "");
-    }
-
-    #[test]
-    fn sees_changes_whatever_an_external_diff_says() {
-        let (dir, repo) = isolated_repo();
-        run(dir.path(), &["config", "diff.external", "true"]);
-        run(dir.path(), &["config", "diff.trustExitCode", "true"]);
-        assert!(repo.changes(&[]).unwrap().is_none());
-        fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
-        assert!(repo.changes(&[]).unwrap().is_some());
-        let tree = repo.tree("HEAD").unwrap();
-        assert!(repo.differs_from_tree(Scope::Tracked, &tree).unwrap());
     }
 
     #[test]
@@ -2841,151 +2372,6 @@ mod tests {
         assert_eq!(fs::read_to_string(saved).unwrap(), "feat: x\n");
     }
 
-    /// Stores `bytes` in `dir`'s repository as a blob, and returns its hash.
-    fn stored(dir: &Path, bytes: &[u8]) -> String {
-        fs::write(dir.join("blob.tmp"), bytes).unwrap();
-        let hash = run(dir, &["hash-object", "-w", "--", "blob.tmp"]);
-        fs::remove_file(dir.join("blob.tmp")).unwrap();
-        hash.trim().to_owned()
-    }
-
-    #[test]
-    fn reads_the_sizes_of_many_blobs_with_one_git() {
-        let (dir, repo) = isolated_repo();
-        let contents = [&b"one\n"[..], b"", b"\0two\nlines\0"];
-        let blobs = contents.map(|bytes| stored(dir.path(), bytes));
-
-        let sizes = repo.blob_sizes(&blobs).unwrap();
-
-        assert_eq!(sizes.len(), 3);
-        let expected = contents.map(|bytes| bytes.len() as u64);
-        assert_eq!(blobs.map(|hash| sizes[&hash]), expected);
-        assert!(repo.blob_sizes(&[]).unwrap().is_empty());
-    }
-
-    /// A blob git doesn't have, an object that isn't a blob, or a word that isn't a hash fails,
-    /// rather than pass for an empty blob.
-    #[test]
-    fn fails_to_size_what_isnt_a_blob() {
-        let (dir, repo) = isolated_repo();
-        let blob = stored(dir.path(), b"one\n");
-        let tree = run(dir.path(), &["rev-parse", "HEAD^{tree}"])
-            .trim()
-            .to_owned();
-        for wrong in ["1".repeat(40), tree, "--batch".to_owned()] {
-            let error = repo.blob_sizes(&[blob.clone(), wrong.clone()]).unwrap_err();
-            assert!(error.to_string().contains(&wrong), "{error}");
-        }
-    }
-
-    #[test]
-    fn reads_whole_blobs_one_after_another_from_one_git() {
-        let (dir, repo) = isolated_repo();
-        let contents = [&b"\0binary\nwith\nline ends\n\0"[..], b"", b"text\n"];
-        let blobs = contents.map(|bytes| stored(dir.path(), bytes));
-        let mut batch = repo.blob_batch().unwrap();
-
-        for (hash, bytes) in blobs.iter().zip(contents).chain(blobs.iter().zip(contents)) {
-            assert_eq!(batch.read(hash, bytes.len() as u64).unwrap(), bytes);
-        }
-    }
-
-    /// The batch fails on a blob it can't read, and on a size other than the one git gives, so
-    /// it never holds more than it was told.
-    #[test]
-    fn fails_to_read_a_blob_git_lacks_or_of_another_size() {
-        let (dir, repo) = isolated_repo();
-        let blob = stored(dir.path(), b"text\n");
-        let batch = || repo.blob_batch().unwrap();
-
-        assert!(batch().read(&"1".repeat(40), 4).is_err());
-        assert!(batch().read("HEAD", 4).is_err());
-        let error = batch().read(&blob, 1 << 40).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("not 1099511627776"),
-            "{error:#}"
-        );
-    }
-
-    /// git takes a 64-digit name in a repository of 40-digit hashes, or a hash in capitals, for a
-    /// ref's name, and answers with what that names: such an answer isn't taken for the hash.
-    #[test]
-    fn fails_on_a_hash_git_takes_for_a_name() {
-        let dir = TempDir::new().unwrap();
-        run(
-            dir.path(),
-            &[
-                "init",
-                "-q",
-                "--object-format=sha1",
-                "--initial-branch",
-                "main",
-            ],
-        );
-        isolate(dir.path());
-        let repo = Repo::open(dir.path()).unwrap();
-        let blob = stored(dir.path(), b"text\n");
-        let long = "a".repeat(64);
-        run(dir.path(), &["tag", &long, &blob]);
-        for name in [long, blob.to_uppercase()] {
-            assert!(
-                repo.blob_sizes(std::slice::from_ref(&name)).is_err(),
-                "{name}"
-            );
-            assert!(repo.blob_batch().unwrap().read(&name, 5).is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn lists_both_paths_of_a_rename_as_changed() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("old.txt"), "the same text\n").unwrap();
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "add old"]);
-        run(dir.path(), &["mv", "old.txt", "new.txt"]);
-        run(dir.path(), &["commit", "-q", "-m", "rename"]);
-        assert_eq!(
-            repo.changed_between("HEAD~", "HEAD").unwrap(),
-            ["new.txt", "old.txt"]
-        );
-        assert!(repo.changed_between("HEAD", "HEAD").unwrap().is_empty());
-    }
-
-    #[test]
-    fn reads_all_the_changes_from_a_subfolder_whatever_diff_relative_says() {
-        let (dir, _repo) = isolated_repo();
-        fs::create_dir(dir.path().join("sub")).unwrap();
-        fs::write(dir.path().join("sub/s.txt"), "s\n").unwrap();
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "add sub"]);
-        run(dir.path(), &["config", "diff.relative", "true"]);
-        let repo = Repo::open(dir.path().join("sub")).unwrap();
-
-        fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
-        let (scope, changes) = repo.changes(&[]).unwrap().expect("a change outside sub/");
-        assert_eq!(scope, Scope::Tracked);
-        assert!(changes.diff.contains("+++ b/lib.rs"), "{}", changes.diff);
-        assert!(changes.stat.contains("lib.rs"), "{}", changes.stat);
-
-        fs::write(dir.path().join("sub/s.txt"), "s2\n").unwrap();
-        run(dir.path(), &["add", "--all"]);
-        let (scope, changes) = repo.changes(&[]).unwrap().unwrap();
-        assert_eq!(scope, Scope::Staged);
-        for name in ["lib.rs", "sub/s.txt"] {
-            assert!(
-                changes.diff.contains(&format!("+++ b/{name}")),
-                "{}",
-                changes.diff
-            );
-        }
-        let patch = repo.patch(Scope::Staged).unwrap();
-        assert!(patch.contains("+++ b/lib.rs") && patch.contains("+++ b/sub/s.txt"));
-        assert_eq!(
-            repo.included_paths(Scope::Staged, &[]).unwrap(),
-            HashSet::from(["lib.rs".to_owned(), "sub/s.txt".to_owned()])
-        );
-    }
-
     #[test]
     fn commits_tracked_changes_without_a_pointer_it_leaves_out() {
         let (dir, repo, _library, moved) = test_support::with_submodule();
@@ -3083,16 +2469,6 @@ mod tests {
         );
         assert_eq!(run(dir.path(), &["show", "HEAD:lib.rs"]), "fn b() {}\n");
         assert_eq!(repo.hidden_changed_pointers().unwrap(), ["library"]);
-    }
-
-    #[test]
-    fn lists_a_hidden_pointer_a_commit_changed() {
-        let (dir, repo, _library, moved) = test_support::with_submodule();
-        run(dir.path(), &["config", "submodule.library.ignore", "all"]);
-        test_support::move_pointer(dir.path(), &moved);
-        run(dir.path(), &["add", "--all"]);
-        run(dir.path(), &["commit", "-q", "-m", "move the library"]);
-        assert_eq!(repo.changed_between("HEAD~", "HEAD").unwrap(), ["library"]);
     }
 
     /// Output whose marks didn't come out as written, as with a log encoding such as UTF-16,
@@ -3378,43 +2754,6 @@ esac
         let head = repo.resolve("HEAD").unwrap().unwrap();
         assert!(repo.parents(&head).unwrap().is_empty());
         assert_eq!(repo.summaries(&[&head]).unwrap()[0].hash, head);
-    }
-
-    /// A commit's changes and files are read by its full hash, so a tag named like its
-    /// abbreviation doesn't change which commit is read; and the changes of several commits
-    /// come together, a first commit's against the empty tree.
-    #[test]
-    fn reads_a_commit_by_its_full_hash_though_a_tag_has_its_short_name() {
-        let (dir, repo) = isolated_repo();
-        let dir = dir.path();
-        let id_of = |revision: &str| {
-            let full = run(dir, &["rev-parse", revision]);
-            let short = run(dir, &["rev-parse", "--short", revision]);
-            CommitId::new(full.trim(), short.trim()).unwrap()
-        };
-        let first = id_of("HEAD");
-        for file in ["a.txt", "b.txt"] {
-            fs::write(dir.join(file), format!("{file}\n")).unwrap();
-            run(dir, &["add", file]);
-            run(dir, &["commit", "-q", "-m", &format!("add {file}")]);
-        }
-        let last = id_of("HEAD");
-        run(dir, &["tag", last.short(), "HEAD~1"]);
-        for named in [&first, &last] {
-            fs::write(dir.join(named.full()), "a file named like a commit\n").unwrap();
-        }
-
-        assert_eq!(repo.files_of(&last).unwrap(), ["b.txt"]);
-        let changes = repo.changes_of(&[&last], &[]).unwrap();
-        assert!(changes.diff.contains("+++ b/b.txt"), "{}", changes.diff);
-        assert!(!changes.diff.contains("a.txt"), "{}", changes.diff);
-        let both = repo.changes_of(&[&first, &last], &[]).unwrap();
-        let files: Vec<&str> = both
-            .diff
-            .lines()
-            .filter_map(|line| line.strip_prefix("+++ b/"))
-            .collect();
-        assert_eq!(files, ["lib.rs", "b.txt"]);
     }
 
     /// The rebase reads git-agent's todo with `#` for comments, whatever `core.commentChar` says,
@@ -3879,31 +3218,6 @@ esac
         assert_eq!(repo.git(&["worktree", "list"]).unwrap().lines().count(), 1);
         let whole = format!("pick {}\npick {}\n", commits[0], commits[1]);
         assert!(repo.rewrite(&tip, Some(&base), &whole).is_ok());
-    }
-
-    /// A blob is read as git writes it, and one git can't read fails at its end rather than
-    /// pass for an empty one.
-    #[test]
-    fn reads_a_blob_and_fails_on_one_git_cannot_read() {
-        let (dir, repo) = isolated_repo();
-        fs::write(dir.path().join("data.bin"), b"a\0b\n").unwrap();
-        let hash = run(dir.path(), &["hash-object", "-w", "data.bin"]);
-        let mut content = Vec::new();
-        std::io::Read::read_to_end(&mut repo.open_blob(hash.trim()).unwrap(), &mut content)
-            .unwrap();
-        assert_eq!(content, b"a\0b\n");
-        let hash = hash.trim().to_owned();
-        assert_eq!(
-            repo.blob_sizes(std::slice::from_ref(&hash)).unwrap()[&hash],
-            4
-        );
-
-        let missing = "1".repeat(40);
-        let mut blob = repo.open_blob(&missing).unwrap();
-        assert!(std::io::Read::read_to_end(&mut blob, &mut Vec::new()).is_err());
-        assert!(repo.blob_sizes(std::slice::from_ref(&missing)).is_err());
-        assert!(repo.open_blob("HEAD").is_err());
-        assert!(repo.blob_sizes(&["a".repeat(41)]).is_err());
     }
 
     /// A repository's textconv driver changes nothing git-agent reads: not the diff the model

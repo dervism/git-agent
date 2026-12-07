@@ -1,9 +1,12 @@
-//! A blob's content, read from git as it comes, so a large one needn't be held whole, and many
-//! small blobs read one after another through one git.
+//! Blobs: their sizes, and their content read from git as it comes, so a large one needn't be held
+//! whole, and many small blobs read one after another through one git.
 
+use super::commit_id::object_hash;
+use super::{Repo, random_hex};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 /// The content of a blob, read from `git cat-file` as git writes it. Reading to the end fails if
 /// git failed, so a blob git couldn't read never passes for an empty one. Dropping it stops git.
@@ -70,7 +73,7 @@ impl BlobBatch {
     /// The whole content of the blob `hash`, whose size is `size`. Fails if git can't read it,
     /// or gives another size, so that no more than `size` bytes are ever held.
     pub fn read(&mut self, hash: &str, size: u64) -> Result<Vec<u8>> {
-        let hash = super::object_hash(hash)?;
+        let hash = object_hash(hash)?;
         self.batch
             .read(hash, size)
             .with_context(|| format!("git couldn't read the blob {hash}"))
@@ -153,10 +156,81 @@ pub(super) fn size_in(hash: &str, header: &str) -> Option<u64> {
     }
 }
 
+impl Repo {
+    /// The sizes in bytes of the blobs `hashes`, as they are rather than as a replacement shows
+    /// them, read by one `git cat-file`. Fails on one that is missing or isn't a blob.
+    pub fn blob_sizes(&self, hashes: &[String]) -> Result<HashMap<String, u64>> {
+        let input: String = hashes
+            .iter()
+            .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
+            .collect::<Result<_>>()?;
+        let args = ["--no-replace-objects", "cat-file", "--batch-check"];
+        let output = self.git_with_input_and_output(&args, input.as_bytes(), &[0])?;
+        let output = String::from_utf8_lossy(&output);
+        let headers: Vec<&str> = output.lines().collect();
+        anyhow::ensure!(
+            headers.len() == hashes.len(),
+            "git gave {} sizes for {} blobs",
+            headers.len(),
+            hashes.len()
+        );
+        hashes
+            .iter()
+            .zip(headers)
+            .map(|(hash, header)| {
+                let size = size_in(hash, header)
+                    .with_context(|| format!("git couldn't read the blob {hash}: {header}"))?;
+                Ok((hash.clone(), size))
+            })
+            .collect()
+    }
+
+    /// A reader of whole blobs, one after another through one `git cat-file`, as they are rather
+    /// than as a replacement shows them.
+    pub fn blob_batch(&self) -> Result<BlobBatch> {
+        let mark = random_hex();
+        let format = format!("--batch=%(objectname) %(objecttype) %(objectsize) {mark}");
+        let child = self.git_reader(
+            &[
+                "-c",
+                "core.bigFileThreshold=16m",
+                "--no-replace-objects",
+                "cat-file",
+                &format,
+            ],
+            Stdio::piped(),
+        )?;
+        Ok(BlobBatch::new(child, mark)?)
+    }
+
+    /// The content of the blob `hash`, as it is rather than as a replacement shows it, read as
+    /// git writes it.
+    pub fn open_blob(&self, hash: &str) -> Result<Blob> {
+        let hash = object_hash(hash)?;
+        // A blob over git's big-file threshold is streamed rather than inflated whole first.
+        let child = self.git_reader(
+            &[
+                "-c",
+                "core.bigFileThreshold=16m",
+                "--no-replace-objects",
+                "cat-file",
+                "blob",
+                hash,
+            ],
+            Stdio::null(),
+        )?;
+        Ok(Blob::new(child, hash)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_support::{isolate, isolated_repo, run};
+    use std::fs;
     use std::io::Cursor;
+    use std::path::Path;
+    use tempfile::TempDir;
 
     const MARK: &str = "0123abcd";
 
@@ -226,5 +300,125 @@ mod tests {
 
         assert!(batch.read(&hash('a'), 5).is_err());
         assert!(batch.output.position() <= MOST_HEADER);
+    }
+
+    /// Stores `bytes` in `dir`'s repository as a blob, and returns its hash.
+    fn stored(dir: &Path, bytes: &[u8]) -> String {
+        fs::write(dir.join("blob.tmp"), bytes).unwrap();
+        let hash = run(dir, &["hash-object", "-w", "--", "blob.tmp"]);
+        fs::remove_file(dir.join("blob.tmp")).unwrap();
+        hash.trim().to_owned()
+    }
+
+    #[test]
+    fn reads_the_sizes_of_many_blobs_with_one_git() {
+        let (dir, repo) = isolated_repo();
+        let contents = [&b"one\n"[..], b"", b"\0two\nlines\0"];
+        let blobs = contents.map(|bytes| stored(dir.path(), bytes));
+
+        let sizes = repo.blob_sizes(&blobs).unwrap();
+
+        assert_eq!(sizes.len(), 3);
+        let expected = contents.map(|bytes| bytes.len() as u64);
+        assert_eq!(blobs.map(|hash| sizes[&hash]), expected);
+        assert!(repo.blob_sizes(&[]).unwrap().is_empty());
+    }
+
+    /// A blob git doesn't have, an object that isn't a blob, or a word that isn't a hash fails,
+    /// rather than pass for an empty blob.
+    #[test]
+    fn fails_to_size_what_isnt_a_blob() {
+        let (dir, repo) = isolated_repo();
+        let blob = stored(dir.path(), b"one\n");
+        let tree = run(dir.path(), &["rev-parse", "HEAD^{tree}"])
+            .trim()
+            .to_owned();
+        for wrong in ["1".repeat(40), tree, "--batch".to_owned()] {
+            let error = repo.blob_sizes(&[blob.clone(), wrong.clone()]).unwrap_err();
+            assert!(error.to_string().contains(&wrong), "{error}");
+        }
+    }
+
+    #[test]
+    fn reads_whole_blobs_one_after_another_from_one_git() {
+        let (dir, repo) = isolated_repo();
+        let contents = [&b"\0binary\nwith\nline ends\n\0"[..], b"", b"text\n"];
+        let blobs = contents.map(|bytes| stored(dir.path(), bytes));
+        let mut batch = repo.blob_batch().unwrap();
+
+        for (hash, bytes) in blobs.iter().zip(contents).chain(blobs.iter().zip(contents)) {
+            assert_eq!(batch.read(hash, bytes.len() as u64).unwrap(), bytes);
+        }
+    }
+
+    /// The batch fails on a blob it can't read, and on a size other than the one git gives, so
+    /// it never holds more than it was told.
+    #[test]
+    fn fails_to_read_a_blob_git_lacks_or_of_another_size() {
+        let (dir, repo) = isolated_repo();
+        let blob = stored(dir.path(), b"text\n");
+        let batch = || repo.blob_batch().unwrap();
+
+        assert!(batch().read(&"1".repeat(40), 4).is_err());
+        assert!(batch().read("HEAD", 4).is_err());
+        let error = batch().read(&blob, 1 << 40).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not 1099511627776"),
+            "{error:#}"
+        );
+    }
+
+    /// git takes a 64-digit name in a repository of 40-digit hashes, or a hash in capitals, for a
+    /// ref's name, and answers with what that names: such an answer isn't taken for the hash.
+    #[test]
+    fn fails_on_a_hash_git_takes_for_a_name() {
+        let dir = TempDir::new().unwrap();
+        run(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--object-format=sha1",
+                "--initial-branch",
+                "main",
+            ],
+        );
+        isolate(dir.path());
+        let repo = Repo::open(dir.path()).unwrap();
+        let blob = stored(dir.path(), b"text\n");
+        let long = "a".repeat(64);
+        run(dir.path(), &["tag", &long, &blob]);
+        for name in [long, blob.to_uppercase()] {
+            assert!(
+                repo.blob_sizes(std::slice::from_ref(&name)).is_err(),
+                "{name}"
+            );
+            assert!(repo.blob_batch().unwrap().read(&name, 5).is_err(), "{name}");
+        }
+    }
+
+    /// A blob is read as git writes it, and one git can't read fails at its end rather than
+    /// pass for an empty one.
+    #[test]
+    fn reads_a_blob_and_fails_on_one_git_cannot_read() {
+        let (dir, repo) = isolated_repo();
+        fs::write(dir.path().join("data.bin"), b"a\0b\n").unwrap();
+        let hash = run(dir.path(), &["hash-object", "-w", "data.bin"]);
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut repo.open_blob(hash.trim()).unwrap(), &mut content)
+            .unwrap();
+        assert_eq!(content, b"a\0b\n");
+        let hash = hash.trim().to_owned();
+        assert_eq!(
+            repo.blob_sizes(std::slice::from_ref(&hash)).unwrap()[&hash],
+            4
+        );
+
+        let missing = "1".repeat(40);
+        let mut blob = repo.open_blob(&missing).unwrap();
+        assert!(std::io::Read::read_to_end(&mut blob, &mut Vec::new()).is_err());
+        assert!(repo.blob_sizes(std::slice::from_ref(&missing)).is_err());
+        assert!(repo.open_blob("HEAD").is_err());
+        assert!(repo.blob_sizes(&["a".repeat(41)]).is_err());
     }
 }

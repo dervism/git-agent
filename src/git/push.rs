@@ -2,6 +2,7 @@
 //! already, the commits that came in from its upstream, and a push that sends one checked commit
 //! there and nothing else.
 
+use super::commit_id::object_hash;
 use super::settings::git_bool;
 use super::{Repo, without_credentials};
 use crate::safe_text::one_line;
@@ -295,7 +296,7 @@ impl Repo {
         destination: &Destination,
         stdout: Stdio,
     ) -> Result<Command> {
-        let commit = super::object_hash(commit)?;
+        let commit = object_hash(commit)?;
         let refspec = format!("{commit}:refs/heads/{}", destination.branch);
         let push = [
             "--no-replace-objects",
@@ -358,7 +359,7 @@ impl Repo {
         }
         let input: String = hashes
             .iter()
-            .map(|hash| super::object_hash(hash).map(|hash| format!("{hash}\n")))
+            .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
             .collect::<Result<_>>()?;
         let args = [
             "--no-replace-objects",

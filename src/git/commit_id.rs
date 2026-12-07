@@ -1,5 +1,7 @@
-//! A commit as git names it.
+//! A commit as git names it, and the full hash an object is named by where a revision or an option
+//! mustn't be.
 
+use anyhow::{Result, bail};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -71,6 +73,16 @@ impl Hash for CommitId {
 impl fmt::Display for CommitId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.short)
+    }
+}
+
+/// `hash`, if it is an object's full hash: 40 or 64 hex digits, so it can't be taken for an
+/// option or a revision.
+pub(super) fn object_hash(hash: &str) -> Result<&str> {
+    if [40, 64].contains(&hash.len()) && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(hash)
+    } else {
+        bail!("git-agent read {hash:?} where a full object hash belongs")
     }
 }
 

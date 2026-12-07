@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 impl Repo {
     pub(super) fn command(&self, args: &[&str]) -> Command {
@@ -101,6 +101,17 @@ impl Repo {
     /// folder, whatever `diff.relative` says.
     pub(super) fn diff_names(&self, args: &[&str]) -> Result<Vec<String>> {
         self.nul_list(&[&WHOLE_TREE[..], args].concat())
+    }
+
+    /// Starts git with `args` and `stdin`, for its stdout to be read as it comes. Its stderr is
+    /// dropped, so that a reader that stops early can't leave git waiting to write there.
+    pub(super) fn git_reader(&self, args: &[&str], stdin: Stdio) -> Result<Child> {
+        self.command(args)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to run git; is it installed?")
     }
 }
 
@@ -283,5 +294,40 @@ mod tests {
         let mut expected = PATHSPEC_SETTINGS.map(str::to_owned);
         expected.sort();
         assert_eq!(test_support::removed_variables(&command), expected);
+    }
+
+    /// git started for its output to be read takes input on a piped stdin and none on a null
+    /// one, and gives its output on stdout, keeping no stderr, whether it succeeds or fails.
+    #[test]
+    fn starts_git_for_its_output_to_be_read() {
+        let (dir, repo) = isolated_repo();
+        fs::write(dir.path().join("text.txt"), "text\n").unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let read = |args: &[&str], stdin: Stdio| {
+            let mut child = repo.git_reader(args, stdin).unwrap();
+            assert!(child.stderr.is_none());
+            if let Some(mut input) = child.stdin.take() {
+                input.write_all(b"text\n").unwrap();
+            }
+            let mut output = String::new();
+            let mut stdout = child.stdout.take().unwrap();
+            stdout.read_to_string(&mut output).unwrap();
+            (child.wait().unwrap().success(), output)
+        };
+        let hash = ["hash-object", "--stdin"];
+        let missing = "f".repeat(40);
+
+        assert_eq!(
+            read(&hash, Stdio::piped()),
+            (true, run(dir.path(), &["hash-object", "text.txt"]))
+        );
+        assert_eq!(
+            read(&hash, Stdio::null()),
+            (true, run(dir.path(), &["hash-object", "empty.txt"]))
+        );
+        assert_eq!(
+            read(&["cat-file", "blob", &missing], Stdio::null()),
+            (false, String::new())
+        );
     }
 }

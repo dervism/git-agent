@@ -2103,6 +2103,7 @@ fn exclude_pathspecs(patterns: &[String]) -> Vec<String> {
 pub mod test_support {
     pub use super::tips::test_support::tips_of;
     use super::*;
+    use std::io;
     use tempfile::TempDir;
 
     /// The variables `command` leaves out of what it inherits, by name, sorted.
@@ -2359,24 +2360,17 @@ pub mod test_support {
             .to_owned();
         (dir, repo, library, moved)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::test_support::{
-        add_remote, commit_elsewhere, git_is_at_least, hook, isolate, isolated_repo, push,
-    };
-    use super::*;
-    use std::cell::Cell;
-    use std::io::{self, Write};
-    use tempfile::TempDir;
+    pub fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
 
-    fn fields(raw: &[&str]) -> Vec<String> {
-        raw.iter().map(ToString::to_string).collect()
+    pub fn log(repo: &Repo) -> String {
+        repo.git(&["log", "--format=%B", "-1"]).unwrap()
     }
 
     /// How many commits [`Repo::published_commits`] reads for `range`.
-    fn published_count(repo: &Repo, range: &[&str]) -> usize {
+    pub fn published_count(repo: &Repo, range: &[&str]) -> usize {
         repo.published_commits(range, |output, marks| {
             let lines = output.split(b'\n').collect::<io::Result<Vec<_>>>()?;
             Ok(lines
@@ -2385,6 +2379,22 @@ mod tests {
                 .count())
         })
         .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{
+        add_remote, commit_elsewhere, git_is_at_least, hook, isolate, isolated_repo, log, names,
+        published_count, push, run,
+    };
+    use super::*;
+    use std::cell::Cell;
+    use std::io::{self, Write};
+    use tempfile::TempDir;
+
+    fn fields(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(ToString::to_string).collect()
     }
 
     /// git is stopped when a reader of a large output fails at once, and the output is read to
@@ -2573,42 +2583,12 @@ mod tests {
         assert!(raw_entries(&no_colon).is_err());
     }
 
-    /// Runs git in `dir`, panicking on failure, and returns its stdout.
-    fn run(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    fn setup() -> (TempDir, Repo) {
-        let dir = TempDir::new().unwrap();
-        run(dir.path(), &["init", "-q", "--initial-branch", "main"]);
-        isolate(dir.path());
-        fs::write(dir.path().join("lib.rs"), "fn a() {}\n").unwrap();
-        run(dir.path(), &["add", "lib.rs"]);
-        run(dir.path(), &["commit", "-q", "-m", "init"]);
-        let repo = Repo::open(dir.path()).unwrap();
-        (dir, repo)
-    }
-
     /// Commits a file with Norwegian letters in its name, then changes it.
     fn change_norwegian_file(dir: &Path) {
         fs::write(dir.join("Kjøre.txt"), "en\n").unwrap();
         run(dir, &["add", "--all"]);
         run(dir, &["commit", "-q", "-m", "add the file"]);
         fs::write(dir.join("Kjøre.txt"), "to\n").unwrap();
-    }
-
-    fn log(repo: &Repo) -> String {
-        repo.git(&["log", "--format=%B", "-1"]).unwrap()
     }
 
     #[test]
@@ -2619,13 +2599,13 @@ mod tests {
 
     #[test]
     fn no_changes() {
-        let (_dir, repo) = setup();
+        let (_dir, repo) = isolated_repo();
         assert!(repo.changes(&[]).unwrap().is_none());
     }
 
     #[test]
     fn unstaged_changes_are_committed_with_all() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
         fs::write(dir.path().join("new.rs"), "fn c() {}\n").unwrap();
 
@@ -2642,7 +2622,7 @@ mod tests {
 
     #[test]
     fn staged_changes_take_priority() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
         fs::write(dir.path().join("staged.rs"), "fn s() {}\n").unwrap();
         repo.git(&["add", "staged.rs"]).unwrap();
@@ -2655,7 +2635,7 @@ mod tests {
 
     #[test]
     fn excluded_files_are_listed_but_not_diffed() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::create_dir(dir.path().join("sub")).unwrap();
         fs::write(dir.path().join("sub/Cargo.lock"), "lock\n").unwrap();
         fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
@@ -2669,7 +2649,7 @@ mod tests {
 
     #[test]
     fn deleted_files_show_only_their_name() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::remove_file(dir.path().join("lib.rs")).unwrap();
 
         let (_, changes) = repo.changes(&[]).unwrap().unwrap();
@@ -2679,7 +2659,7 @@ mod tests {
 
     #[test]
     fn describes_a_branch_since_it_left_the_remote_base() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let remote = add_remote(&repo);
         run(dir.path(), &["switch", "-q", "-c", "feature"]);
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
@@ -2747,7 +2727,7 @@ mod tests {
     #[test]
     fn traces_the_history_of_lines_through_a_rename() {
         use crate::why;
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let write = |content: &str| fs::write(dir.path().join("core.rs"), content).unwrap();
         fs::write(
             dir.path().join("lib.rs"),
@@ -2791,7 +2771,7 @@ mod tests {
 
     #[test]
     fn finds_methods_with_the_built_in_diff_drivers() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let code = "struct Repo;\n\nimpl Repo {\n    fn has_open(&self) {}\n\n    \
                     pub fn open() -> Self {\n        Repo\n    }\n}\n";
         fs::write(dir.path().join("lib.rs"), code).unwrap();
@@ -2819,7 +2799,7 @@ mod tests {
 
     #[test]
     fn resolves_commits_and_their_parents() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
         repo.commit("feat: b\n\nWhy b.", Scope::Tracked, &[], &[])
             .unwrap();
@@ -2844,7 +2824,7 @@ mod tests {
 
     #[test]
     fn creates_a_branch_that_takes_the_changes_along() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let remote = add_remote(&repo);
         commit_elsewhere(&remote, "LICENSE", "MIT\n", "docs: add license");
         run(dir.path(), &["fetch", "-q"]);
@@ -2875,7 +2855,7 @@ mod tests {
 
     #[test]
     fn rewrites_commits_without_touching_the_work_tree() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let _remote = add_remote(&repo);
         let write = |name: &str, content: &str| fs::write(dir.path().join(name), content).unwrap();
         write("lib.rs", "fn a() {}\nfn b() {}\n");
@@ -2957,7 +2937,7 @@ mod tests {
     /// lines meant for a rebase between them; the reads still give the one real commit.
     #[test]
     fn reads_a_commit_whose_message_holds_separator_bytes() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let base = run(dir.path(), &["rev-parse", "--short", "HEAD"]);
         let base = base.trim();
         fs::write(dir.path().join("b.txt"), "b\n").unwrap();
@@ -2990,7 +2970,7 @@ mod tests {
 
     #[test]
     fn detached_head_has_no_branch() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         run(dir.path(), &["switch", "-q", "--detach"]);
         let err = repo.current_branch().unwrap_err();
         assert!(err.to_string().contains("detached"));
@@ -2999,7 +2979,7 @@ mod tests {
     #[test]
     fn shows_file_names_as_they_are_whatever_the_setting_is() {
         for setting in [None, Some("true"), Some("false")] {
-            let (dir, repo) = setup();
+            let (dir, repo) = isolated_repo();
             if let Some(setting) = setting {
                 run(dir.path(), &["config", "core.quotePath", setting]);
             }
@@ -3034,7 +3014,7 @@ mod tests {
     #[test]
     fn keeps_a_patch_in_ascii_whatever_the_setting_is() {
         for setting in [None, Some("true"), Some("false")] {
-            let (dir, repo) = setup();
+            let (dir, repo) = isolated_repo();
             if let Some(setting) = setting {
                 run(dir.path(), &["config", "core.quotePath", setting]);
             }
@@ -3049,7 +3029,7 @@ mod tests {
 
     #[test]
     fn lists_included_paths_in_the_form_a_parsed_patch_names_them() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         for name in ["Kjøre.txt", "tab\there.txt", "skip.lock"] {
             fs::write(dir.path().join(name), "en\n").unwrap();
         }
@@ -3063,7 +3043,7 @@ mod tests {
 
     #[test]
     fn finds_the_names_of_the_candidates_among_the_files_in_head() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::create_dir_all(dir.path().join("deep/er")).unwrap();
         for name in [
             "Kjøre.txt",
@@ -3111,7 +3091,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn leaves_the_quoting_setting_alone_for_commit_hooks() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let hooks = dir.path().join("hooks");
         fs::create_dir(&hooks).unwrap();
         let seen = dir.path().join("seen.txt");
@@ -3168,7 +3148,7 @@ mod tests {
 
     #[test]
     fn tells_when_a_conflict_is_unresolved() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         assert!(repo.unmerged_paths().unwrap().is_empty());
         let blob = run(dir.path(), &["rev-parse", "HEAD:lib.rs"]);
         let entry = format!("100644,{},lib.rs", blob.trim());
@@ -3201,7 +3181,7 @@ mod tests {
 
     #[test]
     fn sees_changes_whatever_an_external_diff_says() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         run(dir.path(), &["config", "diff.external", "true"]);
         run(dir.path(), &["config", "diff.trustExitCode", "true"]);
         assert!(repo.changes(&[]).unwrap().is_none());
@@ -3213,7 +3193,7 @@ mod tests {
 
     #[test]
     fn keeps_hooks_off_for_a_scratch_index() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let hooks = dir.path().join("hooks");
         fs::create_dir(&hooks).unwrap();
         let mark = dir.path().join("hook-ran");
@@ -3262,7 +3242,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn leaves_what_a_hook_prints_to_git_s_stderr() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let lint = "echo 'lint: to stdout'\necho 'lint: to stderr' >&2\nexit 1\n";
         hook(dir.path(), "pre-commit", lint);
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
@@ -3281,7 +3261,7 @@ mod tests {
     /// stdout.
     #[test]
     fn passes_on_git_s_summary_of_the_commit() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
 
         let (made, stderr) = run_with_output(commit_of(&repo, Scope::Tracked, "feat: b"));
@@ -3302,7 +3282,7 @@ mod tests {
     /// them.
     #[test]
     fn passes_on_what_git_says_without_its_colors() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         run(dir, &["config", "status.showUntrackedFiles", "normal"]);
         run(dir, &["config", "color.status", "always"]);
@@ -3325,7 +3305,7 @@ mod tests {
     /// made the commit, so the commit isn't reported as failed.
     #[test]
     fn commits_when_the_reader_of_git_s_stderr_has_gone_away() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -3340,7 +3320,7 @@ mod tests {
 
     #[test]
     fn failed_commit_keeps_message() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
         let err = repo
             .commit("feat: x", Scope::Tracked, &["--no-such-flag".into()], &[])
@@ -3360,7 +3340,7 @@ mod tests {
 
     #[test]
     fn reads_the_sizes_of_many_blobs_with_one_git() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let contents = [&b"one\n"[..], b"", b"\0two\nlines\0"];
         let blobs = contents.map(|bytes| stored(dir.path(), bytes));
 
@@ -3376,7 +3356,7 @@ mod tests {
     /// rather than pass for an empty blob.
     #[test]
     fn fails_to_size_what_isnt_a_blob() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let blob = stored(dir.path(), b"one\n");
         let tree = run(dir.path(), &["rev-parse", "HEAD^{tree}"])
             .trim()
@@ -3389,7 +3369,7 @@ mod tests {
 
     #[test]
     fn reads_whole_blobs_one_after_another_from_one_git() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let contents = [&b"\0binary\nwith\nline ends\n\0"[..], b"", b"text\n"];
         let blobs = contents.map(|bytes| stored(dir.path(), bytes));
         let mut batch = repo.blob_batch().unwrap();
@@ -3403,7 +3383,7 @@ mod tests {
     /// it never holds more than it was told.
     #[test]
     fn fails_to_read_a_blob_git_lacks_or_of_another_size() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let blob = stored(dir.path(), b"text\n");
         let batch = || repo.blob_batch().unwrap();
 
@@ -3445,13 +3425,9 @@ mod tests {
         }
     }
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| name.to_string()).collect()
-    }
-
     #[test]
     fn resets_only_the_paths_it_is_given() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         for name in ["a*", "ab", "blå bær", ":colon"] {
             fs::write(dir.path().join(name), "one\n").unwrap();
         }
@@ -3473,7 +3449,7 @@ mod tests {
 
     #[test]
     fn lists_both_paths_of_a_rename_as_changed() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("old.txt"), "the same text\n").unwrap();
         run(dir.path(), &["add", "--all"]);
         run(dir.path(), &["commit", "-q", "-m", "add old"]);
@@ -3488,7 +3464,7 @@ mod tests {
 
     #[test]
     fn stages_all_but_what_it_is_told_to_leave_out_from_a_subfolder() {
-        let (dir, _repo) = setup();
+        let (dir, _repo) = isolated_repo();
         fs::create_dir(dir.path().join("sub")).unwrap();
         for name in [
             "keep.txt",
@@ -3511,7 +3487,7 @@ mod tests {
 
     #[test]
     fn stages_everything_with_nothing_to_leave_out() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("a.txt"), "x\n").unwrap();
         repo.stage_all_except(&[]).unwrap();
         assert_eq!(repo.staged_against("HEAD").unwrap(), ["a.txt"]);
@@ -3519,7 +3495,7 @@ mod tests {
 
     #[test]
     fn lists_conflicts_outside_the_folder_whatever_diff_relative_says() {
-        let (dir, _repo) = setup();
+        let (dir, _repo) = isolated_repo();
         fs::create_dir(dir.path().join("sub")).unwrap();
         fs::write(dir.path().join("sub/s.txt"), "s\n").unwrap();
         fs::write(dir.path().join("f.txt"), "base\n").unwrap();
@@ -3545,7 +3521,7 @@ mod tests {
 
     #[test]
     fn reads_all_the_changes_from_a_subfolder_whatever_diff_relative_says() {
-        let (dir, _repo) = setup();
+        let (dir, _repo) = isolated_repo();
         fs::create_dir(dir.path().join("sub")).unwrap();
         fs::write(dir.path().join("sub/s.txt"), "s\n").unwrap();
         run(dir.path(), &["add", "--all"]);
@@ -3711,7 +3687,7 @@ mod tests {
 
     #[test]
     fn lists_unmerged_files_once_each_with_their_real_names() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("Kjøre.txt"), "base\n").unwrap();
         run(dir.path(), &["add", "--all"]);
         run(dir.path(), &["commit", "-q", "-m", "base"]);
@@ -3786,7 +3762,7 @@ mod tests {
     /// environment says.
     #[test]
     fn runs_git_without_the_settings_that_change_what_a_pathspec_means() {
-        let (_dir, repo) = setup();
+        let (_dir, repo) = isolated_repo();
         let command = repo.command(&["status"]);
         let mut expected = PATHSPEC_SETTINGS.map(str::to_owned);
         expected.sort();
@@ -3927,7 +3903,7 @@ esac
     /// a push sends, is HEAD as it is.
     #[test]
     fn resolves_a_commit_as_it_is_whatever_a_replacement_says() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         let head = run(dir, &["rev-parse", "HEAD"]);
         let other = run(dir, &["commit-tree", "-m", "other", "HEAD^{tree}"]);
@@ -3952,7 +3928,7 @@ esac
     /// an empty patch and its files named by `files_of`.
     #[test]
     fn reads_a_commit_that_changes_only_excluded_files() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         fs::write(dir.join("Cargo.lock"), "v1\n").unwrap();
         run(dir, &["add", "Cargo.lock"]);
@@ -3982,7 +3958,7 @@ esac
     /// only the lockfile among them.
     #[test]
     fn reads_every_commit_to_tidy_whatever_the_users_log_settings() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         run(dir, &["commit", "-q", "--allow-empty", "-m", "empty"]);
         for (text, subject) in [("v2\n", "lock v2"), ("v1\n", "lock v1")] {
@@ -4558,7 +4534,7 @@ esac
     /// the same.
     #[test]
     fn refuses_a_rewrite_that_leaves_a_commit_out() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let base = repo.resolve("HEAD").unwrap().unwrap();
         run(
             dir.path(),
@@ -4583,7 +4559,7 @@ esac
     /// pass for an empty one.
     #[test]
     fn reads_a_blob_and_fails_on_one_git_cannot_read() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         fs::write(dir.path().join("data.bin"), b"a\0b\n").unwrap();
         let hash = run(dir.path(), &["hash-object", "-w", "data.bin"]);
         let mut content = Vec::new();
@@ -4615,7 +4591,7 @@ esac
     /// content to check.
     #[test]
     fn reads_past_a_textconv_driver() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         convert_text_files(dir, "sed 's/^/converted-by-the-driver /'");
         fs::write(dir.join("notes.txt"), "first\n").unwrap();
@@ -4649,7 +4625,7 @@ esac
     /// A driver that prints the same for every version can't hide a change.
     #[test]
     fn sees_a_change_a_textconv_driver_hides() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         convert_text_files(dir, "echo the-same-for-every-version #");
         fs::write(dir.join("notes.txt"), "one\n").unwrap();
@@ -4664,7 +4640,7 @@ esac
 
     #[test]
     fn reads_the_filter_a_file_is_stored_through() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let attributes = "secret.env filter=crypt\nopen.env -filter\nplain.rs diff=rust\n\
                           set.env filter\n";
         fs::write(dir.path().join(".gitattributes"), attributes).unwrap();
@@ -4683,7 +4659,7 @@ esac
     /// deletes a branch whose first commit it was.
     #[test]
     fn undoes_a_commit_only_while_head_is_at_it() {
-        let (dir, repo) = setup();
+        let (dir, repo) = isolated_repo();
         let dir = dir.path();
         let first = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
         run(dir, &["commit", "-q", "--allow-empty", "-m", "second"]);

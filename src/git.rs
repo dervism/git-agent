@@ -3985,27 +3985,34 @@ mod tests {
         }
     }
 
-    /// Signs every commit in `dir` with a new SSH key whose comment names ann@example.com, and has
-    /// `git log` show each signature's check, before the record git-agent asks for.
+    /// Stands in for gpg the way git calls it, on every git git-agent supports: `-bsau <key>` signs
+    /// what comes in, and `--verify <signature> -` finds a signature by ann@example.com good. Each
+    /// status line follows a newline, as git 2.31 looks for it.
+    #[cfg(unix)]
+    const STAND_IN_FOR_GPG: &str = r#"#!/bin/sh
+cat > /dev/null
+case " $* " in
+*" --verify "*)
+    printf '\n[GNUPG:] GOODSIG 0123456789ABCDEF Ann <ann@example.com>\n'
+    printf 'gpg: Good signature from "Ann <ann@example.com>"\n' >&2
+    ;;
+*)
+    printf '%s\n' '-----BEGIN PGP SIGNATURE-----' '' 'c3RhbmQtaW4=' '-----END PGP SIGNATURE-----'
+    printf '\n[GNUPG:] SIG_CREATED D 22 8 00 0 0123456789ABCDEF\n' >&2
+    ;;
+esac
+"#;
+
+    /// Signs every commit in `dir` through the stand-in for gpg, and has `git log` show each
+    /// signature's check, which names ann@example.com, before the record git-agent asks for.
+    #[cfg(unix)]
     fn sign_commits_and_show_signatures(dir: &Path) {
-        let key = dir.join(".git").join("signing-key");
-        let made = Command::new("ssh-keygen")
-            .args([
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                "ann@example.com",
-                "-f",
-            ])
-            .arg(&key)
-            .status()
-            .expect("ssh-keygen, to sign the commits");
-        assert!(made.success());
-        run(dir, &["config", "gpg.format", "ssh"]);
-        run(dir, &["config", "user.signingkey", &key.to_string_lossy()]);
+        use std::os::unix::fs::PermissionsExt;
+        let signer = dir.join(".git").join("stand-in-for-gpg");
+        fs::write(&signer, STAND_IN_FOR_GPG).unwrap();
+        fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+        run(dir, &["config", "gpg.program", &signer.to_string_lossy()]);
+        run(dir, &["config", "user.signingkey", "ann@example.com"]);
         run(dir, &["config", "commit.gpgsign", "true"]);
         run(dir, &["config", "log.showSignature", "true"]);
     }
@@ -4013,6 +4020,7 @@ mod tests {
     /// The logs git-agent reads ask git not to show signatures, so no reader fails, or takes a
     /// signature's check, which names the signer, for part of a message or a patch.
     #[test]
+    #[cfg(unix)]
     fn reads_signed_commits_whatever_log_show_signature_says() {
         let (dir, repo) = isolated_repo();
         let dir = dir.path();
@@ -4023,7 +4031,7 @@ mod tests {
         }
         let shown = run(dir, &["log", "-1"]);
         assert!(
-            shown.contains("ignature"),
+            shown.contains("Good signature from \"Ann <ann@example.com>\""),
             "git shows no signature check: {shown}"
         );
 

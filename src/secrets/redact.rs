@@ -816,7 +816,7 @@ fn is_version(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::test_support::noise;
+    use crate::secrets::test_support::{key_begin, key_end, noise};
 
     #[test]
     fn finds_a_secret_split_by_an_invisible_character() {
@@ -980,7 +980,8 @@ mod tests {
             format!(r#"source = "git+https://{hex}@github.com/acme/example-app.git""#),
         ];
         assert_found(&lines, "token in a URL");
-        let oauth = format!("https://{hex}:x-oauth-basic@github.com/acme/x.git");
+        let basic = "x-oauth-basic";
+        let oauth = format!("https://{hex}:{basic}@github.com/acme/x.git");
         let (text, kinds) = redacted(&oauth);
         assert_eq!(kinds, ["token in a URL"], "{oauth}");
         assert!(
@@ -1123,12 +1124,17 @@ mod tests {
 
     #[test]
     fn code_that_mentions_a_key_marker_is_not_a_key() {
-        let code =
-            "if pem.starts_with(\"-----BEGIN PRIVATE KEY-----\") {\n    return decode(pem);\n}\n";
-        assert_eq!(text(code, &Place::text("test")).text, code);
-        let message = "expected '-----BEGIN PRIVATE KEY-----'\\\n    , found something else\n";
-        assert_eq!(text(message, &Place::text("test")).text, message);
-        assert!(text(message, &Place::text("test")).findings.is_empty());
+        let code = format!(
+            "if pem.starts_with(\"-----BEGIN {}-----\") {{\n    return decode(pem);\n}}\n",
+            "PRIVATE KEY"
+        );
+        assert_eq!(text(&code, &Place::text("test")).text, code);
+        let message = format!(
+            "expected '-----BEGIN {}-----'\\\n    , found something else\n",
+            "PRIVATE KEY"
+        );
+        assert_eq!(text(&message, &Place::text("test")).text, message);
+        assert!(text(&message, &Place::text("test")).findings.is_empty());
     }
 
     /// A key's BEGIN or END line, put together so this file doesn't look like
@@ -1180,10 +1186,10 @@ mod tests {
     fn keeps_a_private_keys_whole_data_with_its_line() {
         let lines = [
             "x = 1".to_owned(),
-            "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
+            key_begin("OPENSSH"),
             "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9u".to_owned(),
             "A".repeat(64),
-            "-----END OPENSSH PRIVATE KEY-----".to_owned(),
+            key_end("OPENSSH"),
             format!("token = ghp_{}", noise(36)),
         ];
 
@@ -1246,6 +1252,7 @@ mod tests {
     fn finds_keys_passwords_and_values_beside_names_and_selectors() {
         let key = format!("sk-proj-{}", noise(40));
         let password = noise(16);
+        let bracketed = format!("Xy7[:{password}");
         let cases = [
             (format!("OPENAI_API_KEY={key}"), "API key"),
             (format!("{SK_ED25519_CERT},{key}"), "API key"),
@@ -1265,7 +1272,7 @@ mod tests {
                 "password in a URL",
             ),
             (
-                format!("postgres://app:Xy7[:{password}@db.corp.net"),
+                format!("postgres://app:{bracketed}@db.corp.net"),
                 "password in a URL",
             ),
             (format!("password: {password}"), "password value"),
@@ -1321,11 +1328,11 @@ mod tests {
     /// BEGIN line.
     #[test]
     fn takes_a_long_line_in_a_key_block_by_all_of_it() {
-        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
+        let begin = key_begin("OPENSSH");
         let key = || Held::Key;
         let found = |kind: &str| Held::Secrets(vec![secret(kind)]);
         let mut scan = LineScan::default();
-        scan.line(begin);
+        scan.line(&begin);
         assert_eq!(long(&mut scan, &["AAAA", "BBBB"], &["x"]), key());
         assert_eq!(long(&mut scan, &["CCCC", "DDDD"], &["x"]), Held::MoreOfAKey);
         assert_eq!(long(&mut scan, &["EEEE", " ghp"], &["y"]), found("y"));
@@ -1333,7 +1340,7 @@ mod tests {
 
         let mut scan = LineScan::default();
         assert_eq!(long(&mut scan, &["AAAA", "BBBB"], &[]), Held::Nothing);
-        assert_eq!(long(&mut scan, &["x", begin], &[]), Held::Nothing);
+        assert_eq!(long(&mut scan, &["x", &begin], &[]), Held::Nothing);
         assert_eq!(scan.line("AAAA"), key(), "a block begins");
     }
 
@@ -1341,7 +1348,7 @@ mod tests {
     /// line `next` after it.
     fn in_block(before: &[&str], pieces: &[&str], next: &str) -> (Held, Held) {
         let mut scan = LineScan::default();
-        scan.line("-----BEGIN OPENSSH PRIVATE KEY-----");
+        scan.line(&key_begin("OPENSSH"));
         for line in before {
             scan.line(line);
         }
@@ -1443,17 +1450,15 @@ mod tests {
     fn takes_a_long_data_line_into_its_keys_print() {
         let print = |pieces: &[&str]| {
             let mut scan = LineScan::default();
-            scan.line("-----BEGIN OPENSSH PRIVATE KEY-----");
+            scan.line(&key_begin("OPENSSH"));
             assert_eq!(long(&mut scan, pieces, &[]), Held::Key);
-            scan.line("-----END OPENSSH PRIVATE KEY-----");
+            scan.line(&key_end("OPENSSH"));
             let prints: Vec<Fingerprint> =
                 scan.finish().into_iter().map(|(_, print)| print).collect();
             prints
         };
         let whole = |line: &str| {
-            let text = format!(
-                "-----BEGIN OPENSSH PRIVATE KEY-----\n{line}\n-----END OPENSSH PRIVATE KEY-----"
-            );
+            let text = format!("{}\n{line}\n{}", key_begin("OPENSSH"), key_end("OPENSSH"));
             text_print(&text)
         };
 
@@ -1508,16 +1513,15 @@ mod tests {
     /// A key on one line, as in a cloud provider's JSON credentials, is replaced whole.
     #[test]
     fn replaces_a_key_written_on_one_line() {
+        let key = "PRIVATE KEY";
         let line = format!(
-            "\"private_key\": \"-----BEGIN PRIVATE KEY-----\\n{}\\n-----END PRIVATE KEY-----\\n\"",
+            "\"private_key\": \"-----BEGIN {key}-----\\n{}\\n-----END {key}-----\\n\"",
             noise(64)
         );
         let (line, kinds) = redacted(&line);
         assert_eq!(
             line,
-            format!(
-                "\"private_key\": \"-----BEGIN PRIVATE KEY-----{REDACTED}-----END PRIVATE KEY-----\\n\""
-            )
+            format!("\"private_key\": \"-----BEGIN {key}-----{REDACTED}-----END {key}-----\\n\"")
         );
         assert_eq!(kinds, ["private key"]);
     }

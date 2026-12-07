@@ -1,6 +1,6 @@
-//! Rewriting commits: a rebase from a `git rebase -i` todo list of the lines it allows, run in a
-//! temporary worktree so the user's work tree, index and branches are left alone, the git a fold
-//! needs, and moving HEAD to the new tip.
+//! Rewriting commits: a rebase from a todo list of only `pick`, `fixup` and message-amending
+//! `exec` lines, run in a temporary worktree so the user's work tree, index and branches are left
+//! alone, the git a fold needs, and moving HEAD to the new tip.
 
 use super::worktree::TempWorktree;
 use super::{Repo, shell_quote};

@@ -1,5 +1,5 @@
-//! The index: staging and unstaging, its trees, patches applied to it, and the submodule
-//! pointers a diff hides, read and put back as they are.
+//! The index: staging and unstaging, its trees, patches applied to it, the submodule pointers a
+//! diff hides, staged or changed in the work tree, and the staged ones put back as they are.
 
 use super::{Repo, lossless, nul_joined};
 use anyhow::{Result, bail};

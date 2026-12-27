@@ -2,12 +2,25 @@
 //! command and what it said, with every URL in them shown without the user name and password it may
 //! hold, as git itself shows a URL.
 
+use std::borrow::Cow;
+use std::process::ExitStatus;
+
 /// What separates a URL's scheme from the rest of it.
 const SCHEME_END: &str = "://";
 
 /// What git with `args` failing says: the command, then `said`, git's error or how it ended.
 pub(super) fn failure(args: &[&str], said: &[u8]) -> String {
     failure_of("git", args, said)
+}
+
+/// Why a command that ended with `status` failed: what it `said`, or how it ended when it said
+/// nothing, as one that a signal killed.
+pub(crate) fn reason(status: ExitStatus, said: &[u8]) -> Cow<'_, [u8]> {
+    if said.trim_ascii().is_empty() {
+        Cow::Owned(status.to_string().into_bytes())
+    } else {
+        Cow::Borrowed(said)
+    }
 }
 
 /// What another `program` that works with the repository, such as `gh`, says when it fails with

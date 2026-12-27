@@ -2,7 +2,7 @@
 //! `exec` lines, run in a temporary worktree so the user's work tree, index and branches are left
 //! alone, the git a fold needs, and moving HEAD to the new tip.
 
-use super::failure::failure;
+use super::failure::{failure, reason};
 use super::run::Git;
 use super::worktree::TempWorktree;
 use super::{Repo, shell_quote};
@@ -224,7 +224,7 @@ pub(super) fn rebase_failure(
         .filter(|line| line.starts_with("CONFLICT"))
         .collect();
     if conflicts.is_empty() {
-        anyhow!(failure(&["rebase"], &output.stderr))
+        anyhow!(failure(&["rebase"], &reason(output.status, &output.stderr)))
     } else {
         anyhow!(on_conflicts(&conflicts.join("\n  ")))
     }
@@ -668,7 +668,7 @@ mod tests {
             failed("Rebasing (1/2)\n", "fatal: no such commit\n"),
             "`git rebase` failed: fatal: no such commit"
         );
-        assert_eq!(failed("", ""), "`git rebase` failed: ");
+        assert_eq!(failed("", ""), "`git rebase` failed: exit status: 1");
     }
 
     /// The rebase's git runs in its checkout without hooks, whatever `GIT_DIR`, `GIT_WORK_TREE` and

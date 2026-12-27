@@ -1,6 +1,6 @@
 //! The wrapper around the `git` command line. `Repo` opens a repository and sets what each git
 //! runs with: the index, the hooks and the attributes. The modules below hold what git-agent does
-//! with git, one capability each, and this file the settings, pathspecs and revisions they share.
+//! with git, one capability each, and this file the pathspecs and revisions they share.
 
 mod blame;
 pub mod blob;
@@ -36,7 +36,7 @@ pub use rewrite::amend_message_line;
 pub use tips::{CommitMade, MovedRef, Tips};
 
 use anyhow::{Result, bail};
-pub(crate) use failure::{failure_of, without_credentials};
+pub(crate) use failure::{failure_of, reason, without_credentials};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};

@@ -1185,31 +1185,38 @@ mod tests {
     }
 
     /// The files that start processes, or build a command that another file starts. Inside `git`,
-    /// only `run.rs` starts git, `worktree.rs` the `--check` command and `ps`, and `editor.rs` the
-    /// user's editor. `server/http.rs` starts none: its `.status()` is an HTTP response's.
+    /// `run.rs` starts git and no other file does, `worktree.rs` starts `ps` and builds the
+    /// `--check` command, and `editor.rs` starts the user's editor. A file has to name `Command` to
+    /// start a process, whatever it calls it afterwards, so the names are checked too: `cli.rs` and
+    /// `main.rs` have a `Command` of their own. A process started by a crate git-agent uses gets
+    /// past this.
     #[test]
     fn only_some_files_start_processes() {
-        let starting = files_with(
-            &sources(),
-            &[
-                "Command::new",
-                "process::Command",
-                ".spawn(",
-                ".output()",
-                ".status()",
-                ".shell(",
-            ],
-        );
-        let allowed = [
+        let sources = sources();
+        let allowed = set(&[
             "git/editor.rs",
             "git/run.rs",
             "git/worktree.rs",
             "github.rs",
-            "server/http.rs",
             "split/command.rs",
             "temp.rs",
-        ];
-        assert_eq!(starting, set(&allowed));
+        ]);
+        let builds = ["Command::new", "process::Command", ".spawn(", ".shell("];
+        assert_eq!(files_with(&sources, &builds), allowed);
+
+        let naming = files_naming(&sources, &["Command", "CommandExt"]);
+        let own_command = set(&["cli.rs", "main.rs"]);
+        assert_eq!(naming, &allowed | &own_command);
+
+        // `server/http.rs` starts none: its `.status()` is an HTTP response's.
+        let running = files_with(&sources, &[".output()", ".status()"]);
+        assert_eq!(&running - &allowed, set(&["server/http.rs"]));
+
+        let starting_git = allowed.iter().filter(|file| {
+            let source = source_of(&sources, file);
+            source.raw.contains("Command::new(\"git\")")
+        });
+        assert_eq!(starting_git.collect::<Vec<_>>(), ["git/run.rs"]);
     }
 
     /// No code names a device that is the terminal, or a path to one of the process's file

@@ -387,6 +387,26 @@ mod tests {
         assert_eq!(repo.hidden_changed_pointers().unwrap(), ["library"]);
     }
 
+    /// A branch at an object that's gone, or at one that isn't a commit, isn't one without commits.
+    #[test]
+    fn fails_on_a_branch_whose_commit_git_cant_read() {
+        let (dir, repo) = isolated_repo();
+        let blob = run(dir.path(), &["rev-parse", "HEAD:lib.rs"]);
+        let branch = dir.path().join(".git/refs/heads/main");
+        let error_at = |hash: &str| {
+            fs::write(&branch, format!("{hash}\n")).unwrap();
+            repo.head_commit().unwrap_err().to_string()
+        };
+
+        let gone = error_at(&"f".repeat(40));
+        let command = "`git show-ref --verify --quiet refs/heads/main` failed";
+        assert!(gone.starts_with(command), "{gone}");
+        assert_eq!(
+            error_at(blob.trim()),
+            "git couldn't read the commit refs/heads/main is at"
+        );
+    }
+
     /// An undo moves a branch, or a detached HEAD, back only while it's still at the commit, and
     /// deletes a branch whose first commit it was.
     #[test]

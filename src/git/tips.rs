@@ -4,7 +4,7 @@
 use super::Repo;
 use super::commit_id::CommitId;
 use super::commit_id::object_hash;
-use super::failure::failure;
+use super::failure::{failure, reason};
 use super::log::{LogMarks, UNREADABLE_LOG};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -167,7 +167,10 @@ impl Repo {
             Some(1) => Ok(false),
             _ => {
                 let first_line = output.stderr.split(|byte| *byte == b'\n').next();
-                bail!(failure(&args, first_line.unwrap_or_default()))
+                bail!(failure(
+                    &args,
+                    &reason(output.status, first_line.unwrap_or_default())
+                ))
             }
         }
     }

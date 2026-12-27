@@ -3,7 +3,7 @@
 //! bytes, a list of names, input on its standard input, its output as it streams, or whether
 //! `git diff` finds a difference.
 
-use super::failure::{failure, failure_in_worktree};
+use super::failure::{failure, failure_in_worktree, reason};
 use super::{NO_HOOKS, Repo, lossless};
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsStr;
@@ -59,8 +59,8 @@ const NO_GRAFTS: &str = "/dev/null/no-grafts";
 #[must_use]
 pub(super) struct Git {
     command: Command,
-    /// The arguments as a failure names them.
-    args: Vec<String>,
+    /// How many of its arguments come before the caller's, which are those a failure names.
+    settings: usize,
     failure: fn(&[&str], &[u8]) -> String,
 }
 
@@ -83,17 +83,16 @@ impl Git {
     }
 
     fn new(mut command: Command, args: &[&str], failure: fn(&[&str], &[u8]) -> String) -> Self {
+        let settings = command.get_args().len();
         command.args(args);
         Self {
             command,
-            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            settings,
             failure,
         }
     }
 
     pub(super) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
-        let arg = arg.as_ref();
-        self.args.push(arg.to_string_lossy().into_owned());
         self.command.arg(arg);
         self
     }
@@ -112,12 +111,6 @@ impl Git {
     /// where the clone cut it, for both.
     pub(super) fn without_grafts(self) -> Self {
         self.env("GIT_GRAFT_FILE", NO_GRAFTS)
-    }
-
-    /// The command with `stdout` in place of git-agent's own, for [`Git::in_terminal`].
-    pub(super) fn with_stdout(mut self, stdout: Stdio) -> Self {
-        self.command.stdout(stdout);
-        self
     }
 
     /// The command in a process group of its own, which Ctrl-C at git-agent doesn't reach.
@@ -144,7 +137,7 @@ impl Git {
     pub(super) fn stdout(mut self) -> Result<Vec<u8>> {
         let output = self.command.output().context(NOT_STARTED)?;
         if !output.status.success() {
-            bail!(self.failed(&output.stderr));
+            bail!(self.failed(output.status, &output.stderr));
         }
         Ok(output.stdout)
     }
@@ -156,7 +149,7 @@ impl Git {
         match output.status.code() {
             Some(0) => Ok(Some(output.stdout)),
             Some(1) => Ok(None),
-            _ => bail!(self.failed(&output.stderr)),
+            _ => bail!(self.failed(output.status, &output.stderr)),
         }
     }
 
@@ -164,6 +157,12 @@ impl Git {
     /// credentials, and returns how it ended.
     pub(super) fn in_terminal(mut self) -> Result<ExitStatus> {
         self.command.status().context(NOT_STARTED)
+    }
+
+    /// Runs git as [`Git::in_terminal`] does, with `stdout` in place of git-agent's own.
+    pub(super) fn in_terminal_with_stdout(mut self, stdout: Stdio) -> Result<ExitStatus> {
+        self.command.stdout(stdout);
+        self.in_terminal()
     }
 
     /// Runs git with git-agent's input and with `stderr` for its errors, and returns how it ended
@@ -206,7 +205,7 @@ impl Git {
             .code()
             .is_some_and(|code| success.contains(&code))
         {
-            bail!(self.failed(&output.stderr));
+            bail!(self.failed(output.status, &output.stderr));
         }
         written.context("failed to send git its input")?;
         Ok(output.stdout)
@@ -247,7 +246,7 @@ impl Git {
             let status = child.wait().context("failed to wait for git")?;
             let said = said.join().ok().and_then(Result::ok).unwrap_or_default();
             let git_failed = !status.success() && !stopped;
-            settled(outcome, git_failed.then(|| self.failed(&said)))
+            settled(outcome, git_failed.then(|| self.failed(status, &said)))
         })
     }
 
@@ -261,10 +260,12 @@ impl Git {
             .context(NOT_STARTED)
     }
 
-    /// What git failing with `said`, its error, says.
-    fn failed(&self, said: &[u8]) -> String {
-        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
-        (self.failure)(&args, said)
+    /// What git that ended with `status` and wrote `said`, its error, says.
+    fn failed(&self, status: ExitStatus, said: &[u8]) -> String {
+        let args = self.command.get_args().skip(self.settings);
+        let args: Vec<_> = args.map(OsStr::to_string_lossy).collect();
+        let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        (self.failure)(&args, &reason(status, said))
     }
 }
 
@@ -488,6 +489,10 @@ mod tests {
                 "{ending}"
             );
         }
+        assert_eq!(
+            answer("exit 2"),
+            Err("`git ask` failed: exit status: 2".to_owned())
+        );
     }
 
     /// A `git diff` finds a difference, finds none, or fails and says why, which is neither.

@@ -10,7 +10,6 @@ use super::run::Git;
 use crate::safe_text::one_line;
 use crate::ui;
 use anyhow::{Context, Result, bail};
-use std::process::Stdio;
 
 /// Has `git push` find what to send by walking the history, not through reachability bitmaps. It
 /// sets `pack.useBitmaps`, which git has read since bitmaps came in 2.0, rather than
@@ -55,8 +54,8 @@ impl Repo {
     pub fn push_commit(&self, commit: &str, destination: &Destination) -> Result<()> {
         let stdout = ui::child_stdout_on_stderr().context("failed to give git push a stdout")?;
         let status = self
-            .push_command(commit, destination, stdout)?
-            .in_terminal()?;
+            .push_command(commit, destination)?
+            .in_terminal_with_stdout(stdout)?;
         if !status.success() {
             bail!("`git push` failed ({status})");
         }
@@ -70,7 +69,7 @@ impl Repo {
     /// sends it for the remote. A `pre-push` hook inherits that environment: the git it runs sees
     /// no replacements or grafts either, and uses no bitmaps, though git's submodule commands set
     /// the first two aside.
-    fn push_command(&self, commit: &str, destination: &Destination, stdout: Stdio) -> Result<Git> {
+    fn push_command(&self, commit: &str, destination: &Destination) -> Result<Git> {
         let commit = object_hash(commit)?;
         let refspec = format!("{commit}:refs/heads/{}", destination.branch);
         let push = [
@@ -84,8 +83,7 @@ impl Repo {
         ];
         Ok(self
             .command(&[&NO_BITMAPS[..], &push].concat())
-            .without_grafts()
-            .with_stdout(stdout))
+            .without_grafts())
     }
 
     /// Makes the branch of `destination` track it, as `git push --set-upstream` does, once a push
@@ -101,7 +99,6 @@ impl Repo {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[cfg(unix)]
     use crate::git::test_support::hook;
     use crate::git::test_support::{
@@ -111,6 +108,7 @@ mod tests {
     };
     use std::fs;
     use std::path::Path;
+    use std::process::Stdio;
     use tempfile::TempDir;
 
     fn remote_has(remote: &TempDir, branch: &str) -> bool {
@@ -215,9 +213,9 @@ mod tests {
         let destination = repo.push_destination().unwrap();
 
         let status = repo
-            .push_command(&head(&repo), &destination, Stdio::from(writer))
+            .push_command(&head(&repo), &destination)
             .unwrap()
-            .in_terminal()
+            .in_terminal_with_stdout(Stdio::from(writer))
             .unwrap();
 
         assert!(!status.success());
@@ -233,9 +231,9 @@ mod tests {
         let destination = repo.push_destination().unwrap();
 
         let status = repo
-            .push_command(&head(&repo), &destination, Stdio::from(writer))
+            .push_command(&head(&repo), &destination)
             .unwrap()
-            .in_terminal()
+            .in_terminal_with_stdout(Stdio::from(writer))
             .unwrap();
 
         assert!(status.success());
@@ -253,9 +251,9 @@ mod tests {
         let destination = repo.push_destination().unwrap();
 
         let status = repo
-            .push_command(&head(&repo), &destination, Stdio::from(writer))
+            .push_command(&head(&repo), &destination)
             .unwrap()
-            .in_terminal()
+            .in_terminal_with_stdout(Stdio::from(writer))
             .unwrap();
 
         assert!(status.success());

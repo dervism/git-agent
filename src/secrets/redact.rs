@@ -8,8 +8,8 @@
 //! secrets in formats none of the rules know.
 //!
 //! `rules` holds the patterns, `line_scan` reads plain text, `diff_scan` reads diffs, and
-//! `key_block` follows a private key's block from line to line. This file holds the words they
-//! share, and what is made from both readers.
+//! `key_block` follows a private key's block from line to line. This file holds the words the
+//! scans share, `commit`, which reads a commit with both readers, and `scrub`.
 
 use super::finding::{Finding, Place};
 use super::fingerprint::Fingerprint;

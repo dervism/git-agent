@@ -3,13 +3,35 @@
 //! its output as it streams, or whether `git diff` finds a difference.
 
 use super::failure::failure;
-use super::{
-    NO_HOOKS, PATHSPEC_SETTINGS, READABLE_NAMES, Repo, UTF8_LOGS, WHOLE_TREE, lossless,
-    without_grafts,
-};
+use super::{NO_HOOKS, Repo, lossless, without_grafts};
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+
+/// For what people and models read: file names as they are, whatever the
+/// user's setting is. It's passed per command, because `-c` values also reach
+/// `git commit` hooks.
+const READABLE_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
+
+/// Makes `git diff` and `git log` cover the whole work tree, and name paths from its
+/// top, whatever `diff.relative` says. Like [`READABLE_NAMES`], it's passed to each read
+/// and not to `git commit`, because `-c` values reach the user's hooks.
+pub(super) const WHOLE_TREE: [&str; 2] = ["-c", "diff.relative=false"];
+
+/// Makes `git log` and its kin write messages in UTF-8, whatever `i18n.logOutputEncoding`
+/// says: an encoding such as UTF-16 would split the marks that [`super::MarkedLog`] reads records
+/// by.
+const UTF8_LOGS: [&str; 2] = ["-c", "i18n.logOutputEncoding=UTF-8"];
+
+/// Settings in the environment that change what a pathspec means. git-agent writes its
+/// pathspecs for git's default meaning, with magic such as `:(top,exclude)`, which
+/// `GIT_LITERAL_PATHSPECS` would turn into plain names.
+const PATHSPEC_SETTINGS: [&str; 4] = [
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
 
 /// What the reads for the secret checks add to a readable read: the objects as they are,
 /// rather than as `git replace` shows them, a blank context line as git prints it by default,

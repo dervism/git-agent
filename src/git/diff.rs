@@ -3,8 +3,8 @@
 //! the header lines that only repeat what a file's first line says or name blobs.
 
 use super::commit_id::CommitId;
-use super::run::stream_of;
-use super::{Repo, WHOLE_TREE, exclude_pathspecs, lossless, names, with_revisions};
+use super::run::{WHOLE_TREE, stream_of};
+use super::{Repo, exclude_pathspecs, lossless, names, with_revisions};
 use anyhow::Result;
 use std::collections::HashSet;
 

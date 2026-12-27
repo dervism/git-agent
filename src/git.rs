@@ -42,30 +42,6 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// For what people and models read: file names as they are, whatever the
-/// user's setting is. It's passed per command, because `-c` values also reach
-/// `git commit` hooks.
-const READABLE_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
-
-/// Makes `git diff` and `git log` cover the whole work tree, and name paths from its
-/// top, whatever `diff.relative` says. Like [`READABLE_NAMES`], it's passed to each read
-/// and not to `git commit`, because `-c` values reach the user's hooks.
-const WHOLE_TREE: [&str; 2] = ["-c", "diff.relative=false"];
-
-/// Makes `git log` and its kin write messages in UTF-8, whatever `i18n.logOutputEncoding`
-/// says: an encoding such as UTF-16 would split the marks that [`MarkedLog`] reads records by.
-const UTF8_LOGS: [&str; 2] = ["-c", "i18n.logOutputEncoding=UTF-8"];
-
-/// Settings in the environment that change what a pathspec means. git-agent writes its
-/// pathspecs for git's default meaning, with magic such as `:(top,exclude)`, which
-/// `GIT_LITERAL_PATHSPECS` would turn into plain names.
-const PATHSPEC_SETTINGS: [&str; 4] = [
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-];
-
 /// A graft file that can't exist on Unix, where `/dev/null` is no folder, so git reads no grafts
 /// and doesn't warn about a missing file. Elsewhere the reads and the push still read the same one.
 const NO_GRAFTS: &str = "/dev/null/no-grafts";

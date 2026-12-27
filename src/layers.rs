@@ -1188,8 +1188,9 @@ mod tests {
     /// `run.rs` starts git and no other file does, `worktree.rs` starts `ps` and builds the
     /// `--check` command, and `editor.rs` starts the user's editor. A file has to name `Command` to
     /// start a process, whatever it calls it afterwards, so the names are checked too: `cli.rs` and
-    /// `main.rs` have a `Command` of their own. A process started by a crate git-agent uses gets
-    /// past this.
+    /// `main.rs` have a `Command` of their own, so they import nothing from `process` in a group. It
+    /// matches the code as written, so git started by a name built at run time or through a shell
+    /// gets past it, and so does a process that a crate git-agent uses starts.
     #[test]
     fn only_some_files_start_processes() {
         let sources = sources();
@@ -1207,6 +1208,8 @@ mod tests {
         let naming = files_naming(&sources, &["Command", "CommandExt"]);
         let own_command = set(&["cli.rs", "main.rs"]);
         assert_eq!(naming, &allowed | &own_command);
+        let importing = files_with(&sources, &["process::{", "process::*"]);
+        assert!(importing.is_disjoint(&own_command), "{importing:?}");
 
         // `server/http.rs` starts none: its `.status()` is an HTTP response's.
         let running = files_with(&sources, &[".output()", ".status()"]);

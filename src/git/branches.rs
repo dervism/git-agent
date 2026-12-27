@@ -2,7 +2,7 @@
 //! local and remote branches, and a new branch that takes the uncommitted changes along.
 
 use super::Repo;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 
 impl Repo {
     /// Whether `branch` is a local branch.
@@ -57,12 +57,11 @@ impl Repo {
     /// Uncommitted changes come along. The branch doesn't track `start`, so
     /// its first push sets an upstream of its own name.
     pub fn create_branch(&self, name: &str, start: Option<&str>) -> Result<()> {
-        let mut command = self.command(&["switch", "--no-track", "--create", name]);
-        if let Some(start) = start {
-            command.arg(start);
-        }
         // Uses the terminal, so git reports the switch, or what stands in its way.
-        let status = command.status().context("failed to run git switch")?;
+        let status = self
+            .command(&["switch", "--no-track", "--create", name])
+            .args(start)
+            .in_terminal()?;
         if !status.success() {
             bail!("`git switch --create {name}` failed ({status})");
         }
@@ -79,20 +78,10 @@ impl Repo {
 
     /// The branch HEAD is on, such as `refs/heads/main`, or `None` when HEAD is detached.
     pub fn head_branch(&self) -> Result<Option<String>> {
-        let output = self
+        let name = self
             .command(&["symbolic-ref", "--quiet", "HEAD"])
-            .output()
-            .context("failed to run git; is it installed?")?;
-        match output.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-            )),
-            Some(1) => Ok(None),
-            _ => bail!(
-                "`git symbolic-ref HEAD` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }
+            .answer()?;
+        Ok(name.map(|name| String::from_utf8_lossy(&name).trim().to_owned()))
     }
 }
 

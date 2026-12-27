@@ -1,12 +1,18 @@
-//! Running git: its command for this repository and for a read for the secret checks, and the
-//! runners on it, for git's output as text or bytes, a list of names, input on its standard input,
-//! its output as it streams, or whether `git diff` finds a difference.
+//! Running git, which only this module starts: [`Git`], a git command that callers add to and run
+//! without starting anything themselves, and what `Repo` runs with it, for git's output as text or
+//! bytes, a list of names, input on its standard input, its output as it streams, or whether
+//! `git diff` finds a difference.
 
-use super::failure::failure;
-use super::{NO_HOOKS, Repo, lossless, without_grafts};
+use super::failure::{failure, failure_in_worktree};
+use super::{NO_HOOKS, Repo, lossless};
 use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+
+/// Why git didn't start, most likely.
+const NOT_STARTED: &str = "failed to run git; is it installed?";
 
 /// For what people and models read: file names as they are, whatever the
 /// user's setting is. It's passed per command, because `-c` values also reach
@@ -45,8 +51,227 @@ const PUBLISHED_SETTINGS: [&str; 5] = [
     "core.bigFileThreshold=512m",
 ];
 
+/// A graft file that can't exist on Unix, where `/dev/null` is no folder, so git reads no grafts
+/// and doesn't warn about a missing file. Elsewhere the reads and the push still read the same one.
+const NO_GRAFTS: &str = "/dev/null/no-grafts";
+
+/// A git command that this module alone starts, by the runner that fits what's needed of it.
+#[must_use]
+pub(super) struct Git {
+    command: Command,
+    /// The arguments as a failure names them.
+    args: Vec<String>,
+    failure: fn(&[&str], &[u8]) -> String,
+}
+
+/// The commands themselves, and what callers add to them.
+impl Git {
+    /// git with `args` in the folder git-agent runs in, in a repository or not.
+    pub(super) fn anywhere(args: &[&str]) -> Self {
+        Self::new(Command::new("git"), args, failure)
+    }
+
+    /// git with `args` in the temporary checkout at `path`, without hooks and without `variables`,
+    /// which would tie it to the user's repository.
+    pub(super) fn in_checkout(path: &Path, variables: &[String], args: &[&str]) -> Self {
+        let mut command = Command::new("git");
+        command.current_dir(path).args(["-c", NO_HOOKS]);
+        for variable in variables {
+            command.env_remove(variable);
+        }
+        Self::new(command, args, failure_in_worktree)
+    }
+
+    fn new(mut command: Command, args: &[&str], failure: fn(&[&str], &[u8]) -> String) -> Self {
+        command.args(args);
+        Self {
+            command,
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            failure,
+        }
+    }
+
+    pub(super) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        let arg = arg.as_ref();
+        self.args.push(arg.to_string_lossy().into_owned());
+        self.command.arg(arg);
+        self
+    }
+
+    pub(super) fn args<A: AsRef<OsStr>>(self, args: impl IntoIterator<Item = A>) -> Self {
+        args.into_iter().fold(self, Self::arg)
+    }
+
+    pub(super) fn env(mut self, name: &str, value: impl AsRef<OsStr>) -> Self {
+        self.command.env(name, value);
+        self
+    }
+
+    /// The command, seeing each commit with the parents it records, not those a graft gives it, as
+    /// the reads for the secret checks and the push both do. A shallow clone's history still ends
+    /// where the clone cut it, for both.
+    pub(super) fn without_grafts(self) -> Self {
+        self.env("GIT_GRAFT_FILE", NO_GRAFTS)
+    }
+
+    /// The command with `stdout` in place of git-agent's own, for [`Git::in_terminal`].
+    pub(super) fn with_stdout(mut self, stdout: Stdio) -> Self {
+        self.command.stdout(stdout);
+        self
+    }
+
+    /// The command in a process group of its own, which Ctrl-C at git-agent doesn't reach.
+    pub(super) fn in_own_group(mut self) -> Self {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut self.command, 0);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn inner(&self) -> &Command {
+        &self.command
+    }
+}
+
+/// The runners. Each fails when git can't be started.
+impl Git {
+    /// Runs git without input, and returns how it ended with all it wrote.
+    pub(super) fn captured(mut self) -> Result<Output> {
+        self.command.output().context(NOT_STARTED)
+    }
+
+    /// Runs git without input, and returns its stdout as it is, failing with its stderr.
+    pub(super) fn stdout(mut self) -> Result<Vec<u8>> {
+        let output = self.command.output().context(NOT_STARTED)?;
+        if !output.status.success() {
+            bail!(self.failed(&output.stderr));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Runs a git that answers a question by how it exits: with 0 for yes, for which this returns
+    /// its stdout, and with 1 for no. Any other status, or a signal, is a failure, with git's error.
+    pub(super) fn answer(mut self) -> Result<Option<Vec<u8>>> {
+        let output = self.command.output().context(NOT_STARTED)?;
+        match output.status.code() {
+            Some(0) => Ok(Some(output.stdout)),
+            Some(1) => Ok(None),
+            _ => bail!(self.failed(&output.stderr)),
+        }
+    }
+
+    /// Runs git on the terminal, so that it can show its progress and errors and ask for
+    /// credentials, and returns how it ended.
+    pub(super) fn in_terminal(mut self) -> Result<ExitStatus> {
+        self.command.status().context(NOT_STARTED)
+    }
+
+    /// Runs git with git-agent's input and with `stderr` for its errors, and returns how it ended
+    /// with its stdout, which is a pipe that is read whole.
+    pub(super) fn stdout_with_stderr_to(mut self, stderr: Stdio) -> Result<Output> {
+        self.command
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .context(NOT_STARTED)?
+            .wait_with_output()
+            .context("failed to wait for git")
+    }
+
+    /// Starts git with `stdin`, for its stdout to be read as it comes. Its stderr is dropped, so
+    /// that a reader that stops early can't leave git waiting to write there.
+    pub(super) fn reader(mut self, stdin: Stdio) -> Result<Child> {
+        self.command
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context(NOT_STARTED)
+    }
+
+    /// Runs git with `input` on its standard input and returns its stdout. An exit code outside
+    /// `success` fails with its stderr.
+    fn with_input(mut self, input: &[u8], success: &[i32]) -> Result<Vec<u8>> {
+        let mut child = self.piped(Stdio::piped())?;
+        // A thread writes the input, so git can't block on a full stdout meanwhile.
+        let mut stdin = child.stdin.take().context("git has no input")?;
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let output = child.wait_with_output().context("failed to wait for git")?;
+        let written = writer
+            .join()
+            .map_err(|_| anyhow!("writing to git panicked"))?;
+        if !output
+            .status
+            .code()
+            .is_some_and(|code| success.contains(&code))
+        {
+            bail!(self.failed(&output.stderr));
+        }
+        written.context("failed to send git its input")?;
+        Ok(output.stdout)
+    }
+
+    /// Runs git with `input` on its stdin, and gives `read` its stdout as git writes it, failing
+    /// with its stderr when git fails, before or after `read` does. git is stopped when `read`
+    /// fails first, and what `read` leaves of the output is read to the end, so that git can
+    /// finish. git is judged before its output is closed, so that a git the closed pipe ends isn't
+    /// taken for one that failed. A write to git that fails shows as git's own failure.
+    pub(super) fn stream<T>(
+        mut self,
+        input: Option<&[u8]>,
+        read: impl FnOnce(&mut dyn BufRead) -> Result<T>,
+    ) -> Result<T> {
+        let mut child = self.piped(input.map_or_else(Stdio::null, |_| Stdio::piped()))?;
+        let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            bail!("git was started without its output");
+        };
+        let stdin = child.stdin.take();
+        std::thread::scope(|scope| {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                scope.spawn(move || stdin.write_all(input));
+            }
+            let said = scope.spawn(move || {
+                let mut said = Vec::new();
+                stderr.read_to_end(&mut said).map(|_| said)
+            });
+            let mut output = BufReader::new(stdout);
+            let outcome = read(&mut output).and_then(|read| {
+                io::copy(&mut output, &mut io::sink())?;
+                Ok(read)
+            });
+            let git_failed_first = outcome.is_err()
+                && matches!(child.try_wait(), Ok(Some(status)) if !status.success());
+            let stopped = outcome.is_err() && !git_failed_first && child.kill().is_ok();
+            drop(output);
+            let status = child.wait().context("failed to wait for git")?;
+            let said = said.join().ok().and_then(Result::ok).unwrap_or_default();
+            let git_failed = !status.success() && !stopped;
+            settled(outcome, git_failed.then(|| self.failed(&said)))
+        })
+    }
+
+    /// git started with `stdin`, and its stdout and stderr piped.
+    fn piped(&mut self, stdin: Stdio) -> Result<Child> {
+        self.command
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context(NOT_STARTED)
+    }
+
+    /// What git failing with `said`, its error, says.
+    fn failed(&self, said: &[u8]) -> String {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        (self.failure)(&args, said)
+    }
+}
+
 impl Repo {
-    pub(super) fn command(&self, args: &[&str]) -> Command {
+    /// git with `args` for this repository: in its folder, with its index and attributes, and with
+    /// its hooks unless they are off.
+    pub(super) fn command(&self, args: &[&str]) -> Git {
         let mut command = Command::new("git");
         command.current_dir(&self.workdir);
         if self.hooks_off {
@@ -57,14 +282,13 @@ impl Repo {
                 .arg("-c")
                 .arg(format!("core.attributesFile={}", attributes.display()));
         }
-        command.args(args);
         for name in PATHSPEC_SETTINGS {
             command.env_remove(name);
         }
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);
         }
-        command
+        Git::new(command, args, failure)
     }
 
     /// Runs git and returns its stdout, failing with its stderr.
@@ -75,7 +299,7 @@ impl Repo {
 
     /// Runs git and returns its stdout as it is, failing with its stderr.
     pub(super) fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
-        stdout_of(self.command(args), args)
+        self.command(args).stdout()
     }
 
     /// Runs git for a `-z` list, whose names are in the form [`lossless`] describes, so
@@ -102,30 +326,7 @@ impl Repo {
         input: &[u8],
         success: &[i32],
     ) -> Result<Vec<u8>> {
-        let mut child = self
-            .command(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to run git; is it installed?")?;
-        // A thread writes the input, so git can't block on a full stdout meanwhile.
-        let mut stdin = child.stdin.take().context("git has no input")?;
-        let input = input.to_vec();
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let output = child.wait_with_output().context("failed to wait for git")?;
-        let written = writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("writing to git panicked"))?;
-        if !output
-            .status
-            .code()
-            .is_some_and(|code| success.contains(&code))
-        {
-            bail!(failure(args, &output.stderr));
-        }
-        written.context("failed to send git its input")?;
-        Ok(output.stdout)
+        self.command(args).with_input(input, success)
     }
 
     /// Runs git like [`Repo::git`], for output that names files to people or models.
@@ -140,109 +341,26 @@ impl Repo {
         self.nul_list(&[&WHOLE_TREE[..], args].concat())
     }
 
-    /// Starts git with `args` and `stdin`, for its stdout to be read as it comes. Its stderr is
-    /// dropped, so that a reader that stops early can't leave git waiting to write there.
-    pub(super) fn git_reader(&self, args: &[&str], stdin: Stdio) -> Result<Child> {
-        self.command(args)
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to run git; is it installed?")
-    }
-
-    /// git with `args` for a read for the secret checks, and the arguments in full.
-    pub(super) fn published_command<'a>(&self, args: &[&'a str]) -> (Command, Vec<&'a str>) {
-        let args = readable(&[&PUBLISHED_SETTINGS[..], args].concat());
-        let mut command = self.command(&args);
-        without_grafts(&mut command);
-        (command, args)
+    /// git with `args` for a read for the secret checks.
+    pub(super) fn published_command(&self, args: &[&str]) -> Git {
+        self.command(&readable(&[&PUBLISHED_SETTINGS[..], args].concat()))
+            .without_grafts()
     }
 
     /// Whether `git diff` with `args` finds a difference, by its exit status: 1 says it does and 0
     /// that it doesn't. Any other status is a failure, with git's error.
     pub(super) fn has_diff(&self, args: &[&str]) -> Result<bool> {
-        let output = self
-            .command(
-                &[
-                    &WHOLE_TREE[..],
-                    &["diff", "--quiet", "--no-ext-diff", "--no-textconv"],
-                ]
-                .concat(),
-            )
-            .args(args)
-            .output()
-            .context("failed to run git; is it installed?")?;
-        match output.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => bail!(
-                "`git diff` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }
+        let options = ["diff", "--quiet", "--no-ext-diff", "--no-textconv"];
+        let same = self
+            .command(&[&WHOLE_TREE[..], &options, args].concat())
+            .answer()?;
+        Ok(same.is_none())
     }
 }
 
 /// `args` with the settings of a read whose output names files to people or models.
 fn readable<'a>(args: &[&'a str]) -> Vec<&'a str> {
     [&READABLE_NAMES[..], &WHOLE_TREE, &UTF8_LOGS, args].concat()
-}
-
-/// Runs `command`, git with `args` and `input` on its stdin, and gives `read` its stdout as git
-/// writes it, failing with its stderr when git fails, before or after `read` does. git is stopped
-/// when `read` fails first, and what `read` leaves of the output is read to the end, so that git
-/// can finish. git is judged before its output is closed, so that a git the closed pipe ends isn't
-/// taken for one that failed.
-pub(super) fn stream_of<T>(
-    command: Command,
-    args: &[&str],
-    input: Option<&[u8]>,
-    read: impl FnOnce(&mut dyn BufRead) -> Result<T>,
-) -> Result<T> {
-    let mut child = spawned(command, input)?;
-    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        bail!("git was started without its output");
-    };
-    let stdin = child.stdin.take();
-    std::thread::scope(|scope| {
-        if let (Some(mut stdin), Some(input)) = (stdin, input) {
-            scope.spawn(move || stdin.write_all(input));
-        }
-        let said = scope.spawn(move || {
-            let mut said = Vec::new();
-            stderr.read_to_end(&mut said).map(|_| said)
-        });
-        let mut output = BufReader::new(stdout);
-        let outcome = read(&mut output).and_then(|read| {
-            io::copy(&mut output, &mut io::sink())?;
-            Ok(read)
-        });
-        let git_failed_first =
-            outcome.is_err() && matches!(child.try_wait(), Ok(Some(status)) if !status.success());
-        let stopped = outcome.is_err() && !git_failed_first && child.kill().is_ok();
-        drop(output);
-        let status = child.wait().context("failed to wait for git")?;
-        let said = said.join().ok().and_then(Result::ok).unwrap_or_default();
-        let git_failed = !status.success() && !stopped;
-        settled(outcome, git_failed.then(|| failure(args, &said)))
-    })
-}
-
-/// `command` started with its output piped, and its input piped too when there's `input` for it.
-/// A write to git that fails shows as git's own failure.
-fn spawned(mut command: Command, input: Option<&[u8]>) -> Result<std::process::Child> {
-    let stdin = if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to run git; is it installed?")
 }
 
 /// The `outcome` of a read of git's output, unless git `failed`: then git's failure, with the
@@ -253,17 +371,6 @@ fn settled<T>(outcome: Result<T>, failed: Option<String>) -> Result<T> {
         (Ok(_), Some(failed)) => Err(anyhow!(failed)),
         (outcome, None) => outcome,
     }
-}
-
-/// Runs `command`, git with `args`, and returns its stdout as it is, failing with its stderr.
-fn stdout_of(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
-    let output = command
-        .output()
-        .context("failed to run git; is it installed?")?;
-    if !output.status.success() {
-        bail!(failure(args, &output.stderr));
-    }
-    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -304,7 +411,8 @@ mod tests {
         std::thread::spawn(move || {
             let mut command = Command::new("sh");
             command.args(["-c", "exec sleep 30"]);
-            let outcome = stream_of(command, &["log"], None, |_| -> Result<()> { bail!("stop") });
+            let git = Git::new(command, &["log"], failure);
+            let outcome = git.stream(None, |_| -> Result<()> { bail!("stop") });
             sent.send(outcome.map_err(|error| error.to_string()))
                 .unwrap();
         });
@@ -320,12 +428,14 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "printf partial; echo broken >&2; exit 3"]);
 
-        let error = stream_of(command, &["log"], None, |output| -> Result<()> {
-            io::copy(output, &mut io::sink())?;
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            bail!("cut short")
-        })
-        .unwrap_err();
+        let git = Git::new(command, &["log"], failure);
+        let error = git
+            .stream(None, |output| -> Result<()> {
+                io::copy(output, &mut io::sink())?;
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                bail!("cut short")
+            })
+            .unwrap_err();
 
         assert_eq!(format!("{error:#}"), "`git log` failed: broken: cut short");
     }
@@ -354,6 +464,47 @@ mod tests {
         assert_eq!(published_count(&repo, &["HEAD~1..HEAD"]), 1);
     }
 
+    /// `script` in place of a git command, to end the way a test needs.
+    #[cfg(unix)]
+    fn scripted(script: &str) -> Git {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        Git::new(command, &["ask"], failure)
+    }
+
+    /// Only an exit with 0 or 1 is an answer. Any other status, or a signal, is a failure that
+    /// says what git said.
+    #[cfg(unix)]
+    #[test]
+    fn takes_only_an_exit_with_0_or_1_for_an_answer() {
+        let answer = |script: &str| scripted(script).answer().map_err(|error| error.to_string());
+
+        assert_eq!(answer("printf yes"), Ok(Some(b"yes".to_vec())));
+        assert_eq!(answer("printf no; exit 1"), Ok(None));
+        for ending in ["exit 2", "exit 128", "kill -9 $$"] {
+            assert_eq!(
+                answer(&format!("echo broken >&2; {ending}")),
+                Err("`git ask` failed: broken".to_owned()),
+                "{ending}"
+            );
+        }
+    }
+
+    /// A `git diff` finds a difference, finds none, or fails and says why, which is neither.
+    #[test]
+    fn tells_a_difference_from_none_and_from_a_failure() {
+        let (dir, repo) = isolated_repo();
+        assert!(!repo.has_diff(&["HEAD"]).unwrap());
+        fs::write(dir.path().join("lib.rs"), "fn changed() {}\n").unwrap();
+        assert!(repo.has_diff(&["HEAD"]).unwrap());
+
+        let error = repo.has_diff(&["no-such-revision"]).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("diff --quiet"), "{error}");
+        assert!(error.contains("failed: fatal:"), "{error}");
+        assert!(error.contains("no-such-revision"), "{error}");
+    }
+
     /// Every pathspec git-agent writes means what it does by git's default, whatever the
     /// environment says.
     #[test]
@@ -362,7 +513,7 @@ mod tests {
         let command = repo.command(&["status"]);
         let mut expected = PATHSPEC_SETTINGS.map(str::to_owned);
         expected.sort();
-        assert_eq!(test_support::removed_variables(&command), expected);
+        assert_eq!(test_support::removed_variables(command.inner()), expected);
     }
 
     /// git started for its output to be read takes input on a piped stdin and none on a null
@@ -373,7 +524,7 @@ mod tests {
         fs::write(dir.path().join("text.txt"), "text\n").unwrap();
         fs::write(dir.path().join("empty.txt"), "").unwrap();
         let read = |args: &[&str], stdin: Stdio| {
-            let mut child = repo.git_reader(args, stdin).unwrap();
+            let mut child = repo.command(args).reader(stdin).unwrap();
             assert!(child.stderr.is_none());
             if let Some(mut input) = child.stdin.take() {
                 input.write_all(b"text\n").unwrap();

@@ -5,7 +5,6 @@ use super::Repo;
 use super::commit_id::CommitId;
 use super::commit_id::object_hash;
 use super::log::{LogMarks, UNREADABLE_LOG};
-use super::run::stream_of;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -161,10 +160,7 @@ impl Repo {
             object_hash(commit)?,
             object_hash(tip)?,
         ];
-        let (mut command, _) = self.published_command(&args);
-        let output = command
-            .output()
-            .context("failed to run git; is it installed?")?;
+        let output = self.published_command(&args).captured()?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -184,7 +180,7 @@ impl Repo {
             return Ok(Vec::new());
         }
         let revisions = now.revisions_new_since(before);
-        let (command, args) = self.published_command(&[
+        let log = self.published_command(&[
             "log",
             "--no-show-signature",
             "--format=%H %h %P",
@@ -192,7 +188,7 @@ impl Repo {
             "--stdin",
             "--",
         ]);
-        stream_of(command, &args, Some(revisions.as_bytes()), |log| {
+        log.stream(Some(revisions.as_bytes()), |log| {
             log.lines().map(|line| new_commit(&line?)).collect()
         })
     }

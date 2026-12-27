@@ -1,10 +1,10 @@
 //! A temporary checkout of the repository, for work that shouldn't touch the
 //! user's work tree, index or branches.
 
-use super::failure::failure_in_worktree;
+use super::run::Git;
 use super::{NO_HOOKS, Repo};
 use crate::temp::{self, PrivateDir, make_writable};
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,16 +64,16 @@ impl TempWorktree {
         self.folder.path()
     }
 
-    /// A command that runs in the checkout, without inheriting the variables
-    /// that tie git-agent to its own repository, such as `GIT_DIR`. The settings
-    /// given to git-agent's git, as `git -c` gives them, stay.
-    pub fn isolated_command(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
-        command.current_dir(&self.path);
+    /// `sh` with `command`, the user's `--check`, to run in the checkout, without inheriting the
+    /// variables that tie git-agent to its own repository, such as `GIT_DIR`. The settings given
+    /// to git-agent's git, as `git -c` gives them, stay.
+    pub fn shell(&self, command: &str) -> Command {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", command]).current_dir(&self.path);
         for variable in &self.repository_variables {
-            command.env_remove(variable);
+            shell.env_remove(variable);
         }
-        command
+        shell
     }
 
     /// Makes the files match `tree`. Ignored and untracked files stay, such as
@@ -100,15 +100,7 @@ impl TempWorktree {
             from,
             to,
         ];
-        let output = self
-            .git_in_own_group(&args)
-            .output()
-            .context("failed to run git; is it installed?")?;
-        match output.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => bail!(failure_in_worktree(&args, &output.stderr)),
-        }
+        Ok(self.git_in_own_group(&args).answer()?.is_none())
     }
 
     /// Removes everything the tree doesn't hold, including ignored files.
@@ -134,32 +126,21 @@ impl TempWorktree {
 
     /// What git with `args` prints, trimmed, or git's error.
     fn read(&self, args: &[&str]) -> Result<String> {
-        let output = self
-            .git_in_own_group(args)
-            .output()
-            .context("failed to run git; is it installed?")?;
-        if !output.status.success() {
-            bail!(failure_in_worktree(args, &output.stderr));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        let output = self.git_in_own_group(args).stdout()?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
     }
 
     /// git in the checkout, without hooks, in git-agent's process group, so that it can ask on the
     /// terminal, as signing a commit may, and Ctrl-C stops it with git-agent.
-    pub(super) fn git_in_foreground(&self, args: &[&str]) -> Command {
-        let mut command = self.isolated_command("git");
-        command.args(["-c", NO_HOOKS]).args(args);
-        command
+    pub(super) fn git_in_foreground(&self, args: &[&str]) -> Git {
+        Git::in_checkout(&self.path, &self.repository_variables, args)
     }
 
     /// git in the checkout, without hooks, in a process group of its own, so that
     /// Ctrl-C reaches git-agent, which stops the check, and not a git command
     /// halfway through its work.
-    fn git_in_own_group(&self, args: &[&str]) -> Command {
-        let mut command = self.git_in_foreground(args);
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command
+    fn git_in_own_group(&self, args: &[&str]) -> Git {
+        self.git_in_foreground(args).in_own_group()
     }
 }
 
@@ -380,7 +361,7 @@ mod tests {
     fn keeps_the_variables_of_git_agents_repository_out_of_its_commands() {
         let (_dir, repo) = isolated_repo();
         let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
-        assert_runs_apart_in(&worktree, &worktree.isolated_command("true"));
+        assert_runs_apart_in(&worktree, &worktree.shell("true"));
     }
 
     /// Of git's local variables, those that say where a repository is are left out, and the
@@ -402,8 +383,8 @@ mod tests {
         let (_dir, repo) = isolated_repo();
         let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
         let command = worktree.git_in_foreground(&["status"]);
-        assert_runs_apart_in(&worktree, &command);
-        let args: Vec<_> = command.get_args().collect();
+        assert_runs_apart_in(&worktree, command.inner());
+        let args: Vec<_> = command.inner().get_args().collect();
         assert_eq!(args, ["-c", NO_HOOKS, "status"]);
     }
 

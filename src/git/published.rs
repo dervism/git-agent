@@ -5,7 +5,6 @@ use super::Repo;
 use super::commit_id::object_hash;
 use super::diff::Scope;
 use super::log::LogMarks;
-use super::run::stream_of;
 use crate::temp::PrivateDir;
 use anyhow::{Context, Result};
 use std::fs;
@@ -19,8 +18,7 @@ impl Repo {
         args: &[&str],
         read: impl FnOnce(&mut dyn BufRead) -> Result<T>,
     ) -> Result<T> {
-        let (command, args) = self.published_command(args);
-        stream_of(command, &args, None, read)
+        self.published_command(args).stream(None, read)
     }
 
     /// What a commit in `scope` will hold, read for the secret checks rather than for the
@@ -111,8 +109,8 @@ impl Repo {
         args.extend(PUBLISHED_DIFF);
         args.extend_from_slice(revisions);
         args.push("--");
-        let (command, args) = self.published_command(&args);
-        stream_of(command, &args, input, |output| read(output, &marks))
+        self.published_command(&args)
+            .stream(input, |output| read(output, &marks))
     }
 }
 

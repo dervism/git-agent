@@ -1184,6 +1184,9 @@ mod tests {
         assert_eq!(talking, set(&["server"]));
     }
 
+    /// The files that start processes, or build a command that another file starts. Inside `git`,
+    /// only `run.rs` starts git, `worktree.rs` the `--check` command and `ps`, and `editor.rs` the
+    /// user's editor. `server/http.rs` starts none: its `.status()` is an HTTP response's.
     #[test]
     fn only_some_files_start_processes() {
         let starting = files_with(
@@ -1192,17 +1195,17 @@ mod tests {
                 "Command::new",
                 "process::Command",
                 ".spawn(",
-                "isolated_command(",
+                ".output()",
+                ".status()",
+                ".shell(",
             ],
         );
         let allowed = [
-            "git.rs",
-            "git/commit.rs",
             "git/editor.rs",
-            "git/rewrite.rs",
             "git/run.rs",
             "git/worktree.rs",
             "github.rs",
+            "server/http.rs",
             "split/command.rs",
             "temp.rs",
         ];

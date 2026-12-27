@@ -40,18 +40,6 @@ pub(crate) use failure::without_credentials;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-/// A graft file that can't exist on Unix, where `/dev/null` is no folder, so git reads no grafts
-/// and doesn't warn about a missing file. Elsewhere the reads and the push still read the same one.
-const NO_GRAFTS: &str = "/dev/null/no-grafts";
-
-/// Has `command` see each commit with the parents it records, not those a graft gives it, as the
-/// reads for the secret checks and the push both do. A shallow clone's history still ends where
-/// the clone cut it, for both.
-fn without_grafts(command: &mut Command) -> &mut Command {
-    command.env("GIT_GRAFT_FILE", NO_GRAFTS)
-}
 
 pub struct Repo {
     /// Directory git commands run in.

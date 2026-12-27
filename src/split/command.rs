@@ -111,10 +111,8 @@ fn shell_command(
     check: &BuildCheck,
     output: &File,
 ) -> Result<std::process::Command> {
-    let mut command = worktree.isolated_command("sh");
+    let mut command = worktree.shell(&check.command);
     command
-        .arg("-c")
-        .arg(&check.command)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output.try_clone()?)

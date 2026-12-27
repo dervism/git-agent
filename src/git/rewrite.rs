@@ -2,13 +2,14 @@
 //! `exec` lines, run in a temporary worktree so the user's work tree, index and branches are left
 //! alone, the git a fold needs, and moving HEAD to the new tip.
 
+use super::run::Git;
 use super::worktree::TempWorktree;
 use super::{Repo, shell_quote};
 use anyhow::{Context, Result, anyhow, bail};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Output;
 
 impl Repo {
     /// Replays the commits from `head` back to `base` (or to the first commit
@@ -160,9 +161,7 @@ fn refuse_folds_on(printed: &str) -> Result<()> {
 /// tie git-agent to the user's repository, such as `GIT_DIR`, so that the rebase stays in the
 /// worktree. A rebase that fails, or stops before the end of the list, is aborted.
 fn rebase(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Result<String> {
-    let output = rebase_command(worktree, base, todo_path)
-        .output()
-        .context("failed to run git rebase")?;
+    let output = rebase_command(worktree, base, todo_path).captured()?;
     if !output.status.success() {
         abort_rebase(worktree);
         return Err(rebase_failure(&output));
@@ -179,8 +178,8 @@ fn rebase(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Resu
 /// keeps the messages of the commits it makes again as they are stored
 /// (`commit.cleanup=verbatim`), which is safe since [`Repo::rewrite`] lets no line through that
 /// asks git for a message.
-fn rebase_command(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Command {
-    let mut command = worktree.git_in_foreground(&[
+fn rebase_command(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Git {
+    let command = worktree.git_in_foreground(&[
         "-c",
         "rebase.updateRefs=false",
         "-c",
@@ -198,17 +197,18 @@ fn rebase_command(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path)
     let editor = format!("cp {}", shell_quote(&todo_path.to_string_lossy()));
     command
         .env("GIT_SEQUENCE_EDITOR", editor)
-        .env("GIT_EDITOR", "true");
-    command
+        .env("GIT_EDITOR", "true")
 }
 
 /// Ends the rebase in progress in `worktree`, if there is one, as it was before.
 fn abort_rebase(worktree: &TempWorktree) {
-    let _ = worktree.git_in_foreground(&["rebase", "--abort"]).output();
+    let _ = worktree
+        .git_in_foreground(&["rebase", "--abort"])
+        .captured();
 }
 
 /// Why the rebase whose `output` this is failed: the conflicts it ran into, or git's error.
-fn rebase_failure(output: &std::process::Output) -> anyhow::Error {
+fn rebase_failure(output: &Output) -> anyhow::Error {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let conflicts: Vec<&str> = stdout
@@ -257,6 +257,7 @@ mod tests {
     use crate::git::test_support::{self, add_remote, git_is_at_least, isolated_repo, run};
     use crate::git::{NO_HOOKS, Scope};
     use std::cell::Cell;
+    use std::process::Command;
 
     #[test]
     fn rewrites_commits_without_touching_the_work_tree() {
@@ -645,8 +646,8 @@ mod tests {
         let (dir, repo) = isolated_repo();
         let worktree = TempWorktree::add(&repo, "HEAD").unwrap();
         let command = rebase_command(&worktree, None, &dir.path().join("todo"));
-        test_support::assert_runs_apart_in(&worktree, &command);
-        let args: Vec<_> = command.get_args().collect();
+        test_support::assert_runs_apart_in(&worktree, command.inner());
+        let args: Vec<_> = command.inner().get_args().collect();
         assert_eq!(args[..2], ["-c", NO_HOOKS]);
         assert_eq!(args.last().unwrap().to_str(), Some("--root"));
     }

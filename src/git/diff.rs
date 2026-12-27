@@ -3,7 +3,7 @@
 //! the header lines that only repeat what a file's first line says or name blobs.
 
 use super::commit_id::CommitId;
-use super::run::{WHOLE_TREE, stream_of};
+use super::run::WHOLE_TREE;
 use super::{Repo, exclude_pathspecs, lossless, names, with_revisions};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -146,7 +146,7 @@ impl Repo {
             return Ok(HashSet::new());
         }
         let args = ["ls-tree", "-r", "--full-tree", "--name-only", "-z", "HEAD"];
-        stream_of(self.command(&args), &args, None, |output| {
+        self.command(&args).stream(None, |output| {
             let mut found = HashSet::new();
             let mut path = Vec::new();
             while output.read_until(0, &mut path)? > 0 {

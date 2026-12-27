@@ -2,13 +2,14 @@
 //! that sends one checked commit where `git push` would send the branch and nothing else, and the
 //! upstream a first push sets.
 
+use super::Repo;
 use super::commit_id::object_hash;
 use super::remote::Destination;
-use super::{Repo, without_grafts};
+use super::run::Git;
 use crate::safe_text::one_line;
 use crate::ui;
 use anyhow::{Context, Result, bail};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Has `git push` find what to send by walking the history, not through reachability bitmaps. It
 /// sets `pack.useBitmaps`, which git has read since bitmaps came in 2.0, rather than
@@ -33,12 +34,11 @@ impl Repo {
     pub fn rebase_onto_upstream(&self) -> Result<()> {
         let output = self
             .command(&["rebase", "--autostash", "@{upstream}"])
-            .output()
-            .context("failed to run git rebase")?;
+            .captured()?;
         if output.status.success() {
             return Ok(());
         }
-        let _ = self.command(&["rebase", "--abort"]).output();
+        let _ = self.command(&["rebase", "--abort"]).captured();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -64,8 +64,7 @@ impl Repo {
         let stdout = ui::child_stdout_on_stderr().context("failed to give git push a stdout")?;
         let status = self
             .push_command(commit, destination, stdout)?
-            .status()
-            .context("failed to run git push")?;
+            .in_terminal()?;
         if !status.success() {
             bail!("`git push` failed ({status})");
         }
@@ -79,12 +78,7 @@ impl Repo {
     /// sends it for the remote. A `pre-push` hook inherits that environment: the git it runs sees
     /// no replacements or grafts either, and uses no bitmaps, though git's submodule commands set
     /// the first two aside.
-    fn push_command(
-        &self,
-        commit: &str,
-        destination: &Destination,
-        stdout: Stdio,
-    ) -> Result<Command> {
+    fn push_command(&self, commit: &str, destination: &Destination, stdout: Stdio) -> Result<Git> {
         let commit = object_hash(commit)?;
         let refspec = format!("{commit}:refs/heads/{}", destination.branch);
         let push = [
@@ -96,9 +90,10 @@ impl Repo {
             &destination.remote,
             &refspec,
         ];
-        let mut command = self.command(&[&NO_BITMAPS[..], &push].concat());
-        without_grafts(&mut command).stdout(stdout);
-        Ok(command)
+        Ok(self
+            .command(&[&NO_BITMAPS[..], &push].concat())
+            .without_grafts()
+            .with_stdout(stdout))
     }
 
     /// Makes the branch of `destination` track it, as `git push --set-upstream` does, once a push
@@ -230,7 +225,7 @@ mod tests {
         let status = repo
             .push_command(&head(&repo), &destination, Stdio::from(writer))
             .unwrap()
-            .status()
+            .in_terminal()
             .unwrap();
 
         assert!(!status.success());
@@ -248,7 +243,7 @@ mod tests {
         let status = repo
             .push_command(&head(&repo), &destination, Stdio::from(writer))
             .unwrap()
-            .status()
+            .in_terminal()
             .unwrap();
 
         assert!(status.success());
@@ -268,7 +263,7 @@ mod tests {
         let status = repo
             .push_command(&head(&repo), &destination, Stdio::from(writer))
             .unwrap()
-            .status()
+            .in_terminal()
             .unwrap();
 
         assert!(status.success());

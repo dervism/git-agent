@@ -350,10 +350,7 @@ impl Repo {
             refspecs,
         ]
         .concat();
-        let status = self
-            .command(&args)
-            .status()
-            .context("failed to run git fetch")?;
+        let status = self.command(&args).in_terminal()?;
         if !status.success() {
             bail!(failure(&args, status.to_string().as_bytes()));
         }

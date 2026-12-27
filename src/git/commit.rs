@@ -2,6 +2,7 @@
 //! the commit HEAD is at, and a commit undone while its branch is still at it.
 
 use super::diff::Scope;
+use super::run::Git;
 use super::{Repo, lossless};
 use crate::safe_text::without_styles;
 use crate::ui;
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 
 impl Repo {
     /// Commits with `message`. If git fails (e.g. a hook rejects the commit), the message is
@@ -51,27 +52,27 @@ impl Repo {
         scope: Scope,
         extra_args: &[String],
         leave_out: &[String],
-    ) -> Command {
-        let mut command = self.command(&["commit", "--file"]);
-        command.arg(message_file);
+    ) -> Git {
+        let mut command = self.command(&["commit", "--file"]).arg(message_file);
         if scope == Scope::Tracked {
             // What `--all` commits, apart from the work-tree changes in `leave_out`:
             // `--include` adds the work-tree contents of the paths given to what's
             // staged, so a version of a left-out path the user staged is committed.
-            command.arg(if leave_out.is_empty() {
+            command = command.arg(if leave_out.is_empty() {
                 "--all"
             } else {
                 "--include"
             });
         }
-        command.args(extra_args);
+        command = command.args(extra_args);
         if scope == Scope::Tracked && !leave_out.is_empty() {
-            command.args(["--", ":/"]);
-            command.args(leave_out.iter().map(|path| {
-                let mut pathspec = OsString::from(":(top,exclude,literal)");
-                pathspec.push(lossless::to_path(path));
-                pathspec
-            }));
+            command = command
+                .args(["--", ":/"])
+                .args(leave_out.iter().map(|path| {
+                    let mut pathspec = OsString::from(":(top,exclude,literal)");
+                    pathspec.push(lossless::to_path(path));
+                    pathspec
+                }));
         }
         command
     }
@@ -116,9 +117,8 @@ impl Repo {
             .context("HEAD names neither a commit nor a branch")?;
         let found = self
             .command(&["show-ref", "--verify", "--quiet", &branch])
-            .status()
-            .context("failed to run git; is it installed?")?;
-        if found.success() {
+            .answer()?;
+        if found.is_some() {
             bail!("git couldn't read the commit {branch} is at");
         }
         Ok(None)
@@ -135,14 +135,8 @@ struct CommitRun {
 /// Runs `command`, a `git commit`, with `stderr` for git's errors and the hooks' output. git's
 /// stdout is a pipe that is read whole, so a reader of git-agent's output that has gone away
 /// can't kill git once the commit exists.
-fn run_commit(mut command: Command, stderr: Stdio) -> Result<CommitRun> {
-    let output = command
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .context("failed to run git commit")?
-        .wait_with_output()
-        .context("failed to run git commit")?;
+fn run_commit(command: Git, stderr: Stdio) -> Result<CommitRun> {
+    let output = command.stdout_with_stderr_to(stderr)?;
     let said = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(without_styles)
@@ -184,18 +178,17 @@ mod tests {
 
     /// The `git commit` of `scope` in `repo` with `message`, as `Repo::commit` builds it, in the
     /// C locale, so that git says what the tests expect.
-    fn commit_of(repo: &Repo, scope: Scope, message: &str) -> Command {
+    fn commit_of(repo: &Repo, scope: Scope, message: &str) -> Git {
         let file = repo.git_path("TEST_MESSAGE").unwrap();
         fs::write(&file, format!("{message}\n")).unwrap();
-        let mut command = repo.commit_command(&file, scope, &[], &[]);
-        command.env("LC_ALL", "C");
-        command
+        repo.commit_command(&file, scope, &[], &[])
+            .env("LC_ALL", "C")
     }
 
     /// Runs `command` as `Repo::commit` does, with a pipe for git's stderr that a thread reads as
     /// git writes, so that a hook that prints a lot can't make git wait, and gives how git ended
     /// and what it wrote to stderr.
-    fn run_with_output(command: Command) -> (CommitRun, String) {
+    fn run_with_output(command: Git) -> (CommitRun, String) {
         let (reader, writer) = std::io::pipe().unwrap();
         let stderr = std::thread::spawn(move || std::io::read_to_string(reader).unwrap());
         let run = run_commit(command, Stdio::from(writer)).unwrap();

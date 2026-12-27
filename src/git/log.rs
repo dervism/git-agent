@@ -128,8 +128,7 @@ impl Repo {
         let output = self
             .command(&["--no-replace-objects", "rev-parse", "--verify", "--quiet"])
             .arg(format!("{revision}^{{commit}}"))
-            .output()
-            .context("failed to run git; is it installed?")?;
+            .captured()?;
         let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         Ok((output.status.success() && !hash.is_empty()).then_some(hash))
     }

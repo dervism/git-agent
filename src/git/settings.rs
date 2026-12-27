@@ -3,8 +3,7 @@
 //! attributes file is.
 
 use super::Repo;
-use super::failure::failure;
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 impl Repo {
@@ -39,20 +38,13 @@ impl Repo {
     /// git exits with 1 then.
     fn config_values(&self, args: &[&str]) -> Result<Option<Vec<String>>> {
         let args = [&["config", "-z"][..], args].concat();
-        let output = self
-            .command(&args)
-            .output()
-            .context("failed to run git; is it installed?")?;
-        match output.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&output.stdout)
-                    .split_terminator('\0')
-                    .map(str::to_owned)
-                    .collect(),
-            )),
-            Some(1) => Ok(None),
-            _ => bail!(failure(&args, &output.stderr)),
-        }
+        let values = self.command(&args).answer()?;
+        Ok(values.map(|values| {
+            String::from_utf8_lossy(&values)
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect()
+        }))
     }
 
     /// The user's attributes file: `core.attributesFile`, else git's default.

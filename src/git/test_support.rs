@@ -7,6 +7,7 @@ use super::worktree::TempWorktree;
 use super::*;
 use std::fs;
 use std::io::{self, BufRead};
+use std::process::Command;
 use tempfile::TempDir;
 
 /// The variables `command` leaves out of what it inherits, by name, sorted.

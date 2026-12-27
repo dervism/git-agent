@@ -190,16 +190,15 @@ impl Repo {
     pub fn blob_batch(&self) -> Result<BlobBatch> {
         let mark = random_hex();
         let format = format!("--batch=%(objectname) %(objecttype) %(objectsize) {mark}");
-        let child = self.git_reader(
-            &[
+        let child = self
+            .command(&[
                 "-c",
                 "core.bigFileThreshold=16m",
                 "--no-replace-objects",
                 "cat-file",
                 &format,
-            ],
-            Stdio::piped(),
-        )?;
+            ])
+            .reader(Stdio::piped())?;
         Ok(BlobBatch::new(child, mark)?)
     }
 
@@ -208,17 +207,16 @@ impl Repo {
     pub fn open_blob(&self, hash: &str) -> Result<Blob> {
         let hash = object_hash(hash)?;
         // A blob over git's big-file threshold is streamed rather than inflated whole first.
-        let child = self.git_reader(
-            &[
+        let child = self
+            .command(&[
                 "-c",
                 "core.bigFileThreshold=16m",
                 "--no-replace-objects",
                 "cat-file",
                 "blob",
                 hash,
-            ],
-            Stdio::null(),
-        )?;
+            ])
+            .reader(Stdio::null())?;
         Ok(Blob::new(child, hash)?)
     }
 }

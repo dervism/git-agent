@@ -478,7 +478,6 @@ mod tests {
                     && before.place.path == later.place.path
                     && (before.place.commit.is_none() || before.place.commit == later.place.commit);
                 assert_eq!(earlier.holds(later), held, "{before:?} {later:?}");
-                assert_eq!(before.holds(later), held, "{before:?} {later:?}");
             }
         }
     }

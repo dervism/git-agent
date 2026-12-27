@@ -52,7 +52,7 @@ impl Checks {
 
 #[cfg(test)]
 mod tests {
-    use super::super::finding::test_support::{in_commit, token};
+    use super::super::finding::test_support::{in_commit, token, unchecked};
     use super::super::finding::{FileRef, Place};
     use super::*;
     use crate::git::CommitId;
@@ -72,15 +72,13 @@ mod tests {
             token(Place::Arguments, "three"),
             token(Place::text("issue #1"), "four"),
         ];
-        let file = |place: FileRef| Unchecked {
-            place,
-            size: 1,
-            blob: "a".repeat(40),
-        };
-        let big_in_commit = file(FileRef::changed("big.bin").in_commit(&commit));
+        let big_in_commit = unchecked(FileRef::changed("big.bin").in_commit(&commit), "a");
         let read = Scanned {
             findings: elsewhere.iter().chain(&in_a_commit).cloned().collect(),
-            unchecked: vec![file(FileRef::changed("big.bin")), big_in_commit.clone()],
+            unchecked: vec![
+                unchecked(FileRef::changed("big.bin"), "a"),
+                big_in_commit.clone(),
+            ],
         };
         let mut checks = Checks::new(OnSecrets::Warn);
         assert!(checks.findings().is_empty() && checks.unchecked().is_empty());

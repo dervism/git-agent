@@ -300,12 +300,6 @@ impl MarkedLog {
             .collect()
     }
 
-    /// The output as git wrote it.
-    #[cfg(test)]
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
     /// Output that uses git's separators as they are, as tests write it.
     #[cfg(test)]
     pub fn plain(text: &str) -> Self {
@@ -601,8 +595,7 @@ esac
 
         let commits = repo.commits(&["HEAD~2..HEAD"]).unwrap();
         let patches = repo.commit_patches(&["HEAD~2..HEAD"], &[]).unwrap();
-        let lines = repo.line_history("lib.rs", "1,1", 10).unwrap();
-        let history = crate::why::parse_history(&lines).unwrap();
+        let history = repo.line_history("lib.rs", "1,1", 10).unwrap();
 
         assert_eq!((commits.len(), patches.len(), history.len()), (2, 2, 3));
         let texts = commits

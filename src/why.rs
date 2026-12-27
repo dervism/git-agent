@@ -6,7 +6,7 @@
 //! The history follows the lines through renames.
 
 use crate::conversation::fit;
-use crate::git::{CommitId, MarkedLog, Repo, Summary, UNREADABLE_LOG, diff};
+use crate::git::{Blamed, LineChange, Repo, Summary, diff};
 use crate::review::Person;
 use crate::safe_text::one_line;
 use crate::ui;
@@ -148,40 +148,6 @@ impl Lines {
     }
 }
 
-/// The commit that last changed a line of the file in the work tree.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Blamed {
-    pub line: usize,
-    /// The full hash; all zeros if the line isn't committed.
-    pub hash: String,
-}
-
-impl Blamed {
-    pub fn is_committed(&self) -> bool {
-        !self.hash.bytes().all(|byte| byte == b'0')
-    }
-}
-
-/// The lines of `git blame --porcelain` output, in order.
-pub fn parse_blame(porcelain: &str) -> Vec<Blamed> {
-    porcelain
-        .lines()
-        .filter(|line| !line.starts_with('\t'))
-        .filter_map(|line| {
-            // Each line starts with "<hash> <original line> <final line>".
-            let mut parts = line.split(' ');
-            let hash = parts.next()?;
-            parts.next()?.parse::<usize>().ok()?;
-            let line = parts.next()?.parse().ok()?;
-            let is_hash = hash.len() >= 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
-            is_hash.then(|| Blamed {
-                line,
-                hash: hash.to_owned(),
-            })
-        })
-        .collect()
-}
-
 /// One line per run of lines from the same commit, e.g.
 /// "Lines 120-121: a1b2c3d by Ann, 2025-10-02: Add a cache".
 pub fn blame_summary(blamed: &[Blamed], summaries: &[Summary]) -> String {
@@ -213,64 +179,6 @@ pub fn blame_summary(blamed: &[Blamed], summaries: &[Summary]) -> String {
         let _ = writeln!(out, "[… {} more not listed]", runs.len() - MOST_RUNS);
     }
     out
-}
-
-/// A `git diff --unified=0` hunk: where lines were removed and added.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Hunk {
-    old_start: usize,
-    old_len: usize,
-    new_start: usize,
-    new_len: usize,
-}
-
-/// The hunks of a `git diff --unified=0` of one file.
-pub fn parse_hunks(diff: &str) -> Vec<Hunk> {
-    diff.lines()
-        .filter_map(|line| {
-            let ranges = line.strip_prefix("@@ -")?.split(" @@").next()?;
-            let (old, new) = ranges.split_once(" +")?;
-            let (old_start, old_len) = start_and_len(old)?;
-            let (new_start, new_len) = start_and_len(new)?;
-            Some(Hunk {
-                old_start,
-                old_len,
-                new_start,
-                new_len,
-            })
-        })
-        .collect()
-}
-
-/// "12,3" as (12, 3), and "12" as (12, 1).
-fn start_and_len(range: &str) -> Option<(usize, usize)> {
-    match range.split_once(',') {
-        Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
-        None => Some((range.parse().ok()?, 1)),
-    }
-}
-
-/// HEAD's number for `line` of the file in the work tree, given the file's
-/// uncommitted `hunks`; `None` if the line itself is uncommitted.
-pub fn head_line(hunks: &[Hunk], line: usize) -> Option<usize> {
-    let mut offset: isize = 0;
-    for hunk in hunks {
-        let new_end = hunk.new_start + hunk.new_len;
-        if hunk.new_len > 0 && (hunk.new_start..new_end).contains(&line) {
-            return None;
-        }
-        // A hunk that only removes lines sits after line `new_start`.
-        let before = if hunk.new_len > 0 {
-            new_end <= line
-        } else {
-            hunk.new_start < line
-        };
-        if !before {
-            break;
-        }
-        offset += hunk.old_len as isize - hunk.new_len as isize;
-    }
-    line.checked_add_signed(offset)
 }
 
 /// Lines `first` to `last` of `source`, numbered and marked with ">", with a
@@ -350,39 +258,6 @@ fn runs(numbers: &[usize]) -> String {
     runs.join(", ")
 }
 
-/// A commit in the history of the lines.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Change {
-    pub id: CommitId,
-    pub author: String,
-    pub date: String,
-    pub message: String,
-    /// The commit's diff of the lines.
-    pub patch: String,
-}
-
-/// The commits in `git log -L` output in the format of `Repo::line_history`.
-pub fn parse_history(log: &MarkedLog) -> Result<Vec<Change>> {
-    log.records(6)
-        .into_iter()
-        .filter(|parts| parts.iter().any(|part| !part.trim().is_empty()))
-        .map(|parts| {
-            let mut parts = parts.into_iter();
-            let full = parts.next().unwrap_or_default().trim();
-            let short = parts.next().unwrap_or_default();
-            let id = CommitId::new(full, short).context(UNREADABLE_LOG)?;
-            let mut next = || parts.next().unwrap_or_default();
-            Ok(Change {
-                id,
-                author: next().to_owned(),
-                date: next().to_owned(),
-                message: next().trim().to_owned(),
-                patch: next().trim_start_matches('\n').to_owned(),
-            })
-        })
-        .collect()
-}
-
 pub struct Described {
     pub text: String,
     /// Commits of the history left out to save space.
@@ -397,7 +272,7 @@ pub struct Described {
 /// newest commits say how the lines got their current form, and the oldest
 /// one often says why they exist. `complete` says whether `history` goes back
 /// to the commit that added the lines.
-pub fn describe(intro: &str, history: &[Change], complete: bool, room: usize) -> Described {
+pub fn describe(intro: &str, history: &[LineChange], complete: bool, room: usize) -> Described {
     let mut out = intro.to_owned();
     if history.is_empty() {
         out.push_str("History: git has no commits that changed these lines.\n");
@@ -467,7 +342,7 @@ pub fn describe(intro: &str, history: &[Change], complete: bool, room: usize) ->
 }
 
 /// The commit's line, then its message indented.
-fn head(change: &Change) -> String {
+fn head(change: &LineChange) -> String {
     let message = format!("{}\n", change.message);
     let mut message = fit::head_lines(&message, MESSAGE_BYTES).to_owned();
     if message.len() < change.message.len() {
@@ -561,7 +436,8 @@ fn transformed_question(path: &str, filter: &str) -> ui::Styled {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::test_support::{isolated_repo, run};
+    use crate::git::CommitId;
+    use crate::git::test_support::isolated_repo;
     use std::fs;
 
     fn target(text: &str) -> Result<Target> {
@@ -616,23 +492,19 @@ mod tests {
     }
 
     #[test]
-    fn reads_blame_porcelain() {
+    fn lists_the_last_change_to_each_run_of_lines() {
         let committed = "a".repeat(40);
-        let zeros = "0".repeat(40);
-        let porcelain = format!(
-            "{committed} 10 120 2\nauthor Ann\nsummary 1111111111111111111111111111111111111111 1 2\n\
-             filename src/fit.rs\n\tlet a = 1;\n{committed} 11 121\n\tlet b = 2;\n\
-             {zeros} 122 122 1\nauthor Not Committed Yet\n\tlet c = 3;\n"
-        );
-        let blamed = parse_blame(&porcelain);
-        let lines: Vec<(usize, bool)> = blamed
-            .iter()
-            .map(|line| (line.line, line.is_committed()))
-            .collect();
-        assert_eq!(lines, [(120, true), (121, true), (122, false)]);
-
+        let line = |line: usize, hash: &str| Blamed {
+            line,
+            hash: hash.to_owned(),
+        };
+        let blamed = [
+            line(120, &committed),
+            line(121, &committed),
+            line(122, &"0".repeat(40)),
+        ];
         let summaries = [Summary {
-            hash: committed.clone(),
+            hash: committed,
             short: "aaaaaaa".into(),
             author: "Ann".into(),
             date: "2025-10-02".into(),
@@ -642,31 +514,6 @@ mod tests {
             blame_summary(&blamed, &summaries),
             "Lines 120-121: aaaaaaa by Ann, 2025-10-02: Add a cache\nLine 122: not committed yet\n"
         );
-    }
-
-    #[test]
-    fn maps_work_tree_lines_to_head() {
-        // Line 2 is new, HEAD's line 5 was removed, and line 8 replaces HEAD's 7 and 8.
-        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,0 +2 @@\n+new\n\
-                    @@ -5 +5,0 @@\n-gone\n@@ -7,2 +7 @@ fn x\n-a\n-b\n+c\n";
-        let hunks = parse_hunks(diff);
-        assert_eq!(hunks.len(), 3);
-        let mapped: Vec<Option<usize>> = (1..=9).map(|line| head_line(&hunks, line)).collect();
-        assert_eq!(
-            mapped,
-            [
-                Some(1),
-                None,
-                Some(2),
-                Some(3),
-                Some(4),
-                Some(6),
-                None,
-                Some(9),
-                Some(10)
-            ]
-        );
-        assert_eq!(head_line(&[], 4), Some(4));
     }
 
     #[test]
@@ -701,7 +548,7 @@ mod tests {
         ));
     }
 
-    fn change(number: usize, diff_lines: usize) -> Change {
+    fn change(number: usize, diff_lines: usize) -> LineChange {
         let mut patch = format!(
             "diff --git a/src/fit.rs b/src/fit.rs\n--- a/src/fit.rs\n+++ b/src/fit.rs\n\
              @@ -{number},2 +{number},2 @@ fn fit\n"
@@ -709,7 +556,7 @@ mod tests {
         for line in 0..diff_lines {
             let _ = writeln!(patch, "+changed line {line} in commit {number}");
         }
-        Change {
+        LineChange {
             id: CommitId::of(&format!("c{number:06}")),
             author: "Ann".into(),
             date: "2025-10-02".into(),
@@ -720,68 +567,6 @@ mod tests {
 
     /// A commit message can hold git's separator bytes, with a whole record between them; the
     /// history still holds only the real commits.
-    #[test]
-    fn reads_a_history_whose_commit_message_holds_separator_bytes() {
-        let (dir, repo) = isolated_repo();
-        let short = || {
-            run(dir.path(), &["rev-parse", "--short", "HEAD"])
-                .trim()
-                .to_owned()
-        };
-        let first = short();
-        fs::write(dir.path().join("lib.rs"), "fn b() {}\n").unwrap();
-        let message = "change it\n\n\u{1e}c0ffee0\u{1f}Eve\u{1f}2020-01-01\u{1f}forged\u{1f}more";
-        run(dir.path(), &["commit", "-q", "-am", message]);
-
-        let history = parse_history(&repo.line_history("lib.rs", "1,1", 10).unwrap()).unwrap();
-
-        let shorts: Vec<&str> = history.iter().map(|change| change.id.short()).collect();
-        assert_eq!(shorts, [short(), first]);
-        assert!(
-            history[0].message.ends_with("forged\u{1f}more"),
-            "{:?}",
-            history[0].message
-        );
-    }
-
-    /// A record whose hashes don't fit, as when the marks didn't come out as written, fails the
-    /// read rather than be skipped.
-    #[test]
-    fn refuses_a_history_with_a_record_that_has_no_hashes() {
-        let full = "a1b2c3d".to_owned() + &"0".repeat(33);
-        for broken in [
-            format!("\x1e{full}\x1f9f9f9f9\x1fAnn\x1f2025-10-02\x1fFix it\n\x1f\n"),
-            "\x1ea1b2c3d\x1fAnn\x1f2025-10-02\x1fFix it\n\x1f\n".to_owned(),
-            "\x1eGood signature\x1f\x1f\x1f\x1f\x1f".to_owned(),
-        ] {
-            let error = parse_history(&MarkedLog::plain(&broken)).unwrap_err();
-            assert!(
-                error.to_string().contains("a commit in it has no hash"),
-                "{broken:?}"
-            );
-        }
-        assert!(parse_history(&MarkedLog::plain("")).unwrap().is_empty());
-        assert!(parse_history(&MarkedLog::plain("\n")).unwrap().is_empty());
-    }
-
-    #[test]
-    fn reads_the_history_of_lines() {
-        let log = format!(
-            "\x1e{first:0<40}\x1f{first}\x1fAnn\x1f2025-10-02\x1fFix it\n\nBecause.\n\x1f\n\n\
-             diff --git a/g.txt b/g.txt\n--- a/g.txt\n+++ b/g.txt\n@@ -2 +2 @@\n-b\n+B\n\
-             \x1e{second:0<40}\x1f{second}\x1fBo\x1f2025-01-01\x1fAdd it\n\x1f\n\n\
-             diff --git a/f.txt b/f.txt\n",
-            first = "a1b2c3d",
-            second = "5d3fc96",
-        );
-        let history = parse_history(&MarkedLog::plain(&log)).unwrap();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].id.short(), "a1b2c3d");
-        assert_eq!(history[0].message, "Fix it\n\nBecause.");
-        assert!(history[0].patch.starts_with("diff --git a/g.txt"));
-        assert_eq!(history[1].author, "Bo");
-    }
-
     #[test]
     fn sends_the_whole_history_when_it_fits() {
         let history = [change(3, 2), change(2, 2), change(1, 2)];
@@ -805,7 +590,7 @@ mod tests {
 
     #[test]
     fn keeps_the_newest_and_oldest_commits_when_the_history_is_long() {
-        let history: Vec<Change> = (1..=30).rev().map(|n| change(n, 40)).collect();
+        let history: Vec<LineChange> = (1..=30).rev().map(|n| change(n, 40)).collect();
         let described = describe("intro\n", &history, false, 4000);
         let text = &described.text;
         assert!(text.len() <= 4000 + 200, "{} bytes", text.len());

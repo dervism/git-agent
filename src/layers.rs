@@ -74,9 +74,6 @@ const KNOWN: &[(&str, &str)] = &[
     // Step 4: each feature owns its arguments.
     ("explain", "cli"),
     ("split", "cli"),
-    // Step 5: why's parsers of git's output move to `git/blame.rs`, and git's tests build their
-    // line ranges themselves instead of with `why::Target` and `why::head_line`.
-    ("git", "why"),
 ];
 
 /// Lints that, allowed or expected, would let text reach the terminal past `ui`'s gate, or

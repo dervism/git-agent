@@ -158,7 +158,7 @@ The core:
 | `git/branches.rs` | Branches: the one HEAD is on, which names are branches or could be, and a new branch that takes the changes along. |
 | `git/remote.rs` | Where a push goes and what's there: the remotes, their URLs and fetches, where a bare `git push` would send the branch (`Destination`), what each place has already, and the default base. |
 | `git/push.rs` | Pushing a branch: what came in from upstream and the rebase onto it, a push of one checked commit, and the upstream a first push sets. |
-| `git/blame.rs` | Where a file's lines come from: blame, uncommitted hunks, a range of lines' history, the file's filter, and the attributes that find functions. |
+| `git/blame.rs` | Where a file's lines come from, read into values: blame, uncommitted hunks, a range of lines' history, the file's filter, and the attributes that find functions. |
 | `git/names.rs` | How git writes file names, and the readable form git-agent shows them in. |
 | `git/lossless.rs` | Text that holds any bytes, so a patch of a file that isn't UTF-8 reaches `git apply` unchanged. |
 | `git/settings.rs` | git's settings, read as git reads them, booleans included, and where the user's attributes file is. |

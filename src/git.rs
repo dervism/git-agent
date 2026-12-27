@@ -27,11 +27,12 @@ pub mod test_support;
 mod tips;
 pub mod worktree;
 
+pub use blame::{Blamed, LineChange, head_line};
 pub use commit_id::CommitId;
 pub use diff::{Changes, Scope};
 pub use editor::edit_file;
 pub use index::IndexEntry;
-pub use log::{Commit, CommitPatch, LogLine, LogMarks, MarkedLog, Summary, UNREADABLE_LOG};
+pub use log::{Commit, CommitPatch, LogLine, LogMarks, Summary, UNREADABLE_LOG};
 pub use remote::Destination;
 pub use rewrite::amend_message_line;
 pub use tips::{CommitMade, MovedRef, Tips};
@@ -312,7 +313,7 @@ mod tests {
             );
             assert!(changes.stat.contains("Kjøre.txt"), "{setting:?}");
             assert!(!changes.stat.contains("303"), "{setting:?}");
-            let hunks = repo.uncommitted_hunks("Kjøre.txt").unwrap();
+            let hunks = repo.uncommitted_diff("Kjøre.txt").unwrap();
             assert!(hunks.contains("a/Kjøre.txt b/Kjøre.txt"), "{setting:?}");
             run(dir.path(), &["add", "--all"]);
             run(dir.path(), &["commit", "-q", "-m", "change the file"]);
@@ -327,7 +328,7 @@ mod tests {
                 "{setting:?}"
             );
             let history = repo.line_history("Kjøre.txt", "1,1", 1).unwrap();
-            let history = history.text();
+            let history = &history[0].patch;
             assert!(history.contains("a/Kjøre.txt b/Kjøre.txt"), "{setting:?}");
         }
     }
@@ -428,12 +429,13 @@ mod tests {
             repo.commit_patches(&["HEAD~1..HEAD"], &[]).unwrap()[0]
                 .patch
                 .clone(),
-            repo.blame("notes.txt", "1,2").unwrap(),
-            repo.uncommitted_hunks("notes.txt").unwrap(),
+            repo.blame_porcelain("notes.txt", "1,2").unwrap(),
+            repo.uncommitted_diff("notes.txt").unwrap(),
             repo.line_history("notes.txt", "1,2", 5)
                 .unwrap()
-                .text()
-                .to_owned(),
+                .into_iter()
+                .map(|change| change.patch)
+                .collect(),
         ];
 
         for read in &reads {

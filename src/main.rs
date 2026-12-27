@@ -1179,9 +1179,9 @@ async fn explain_lines(args: &WhyArgs, overrides: &Overrides) -> Result<()> {
 /// What git knows about the lines `git agent why` explains.
 struct Known {
     /// The commit that last changed each line; at least one line is committed.
-    blamed: Vec<why::Blamed>,
+    blamed: Vec<git::Blamed>,
     /// The newest commits that changed the lines, newest first.
-    history: Vec<why::Change>,
+    history: Vec<git::LineChange>,
     /// Whether `history` goes back to the commit that added the lines.
     complete: bool,
 }
@@ -1190,7 +1190,7 @@ struct Known {
 /// if none of them are committed.
 fn look_up(repo: &Repo, target: &why::Target) -> Result<Option<Known>> {
     let mut patterns = target.ranges().into_iter();
-    let (range, blame) = loop {
+    let (range, blamed) = loop {
         let Some(range) = patterns.next() else {
             let why::Lines::Function(name) = &target.lines else {
                 unreachable!("a range of lines has a pattern");
@@ -1203,13 +1203,12 @@ fn look_up(repo: &Repo, target: &why::Target) -> Result<Option<Known>> {
             );
         };
         match repo.blame(&target.path, &range) {
-            Ok(blame) => break (range, blame),
+            Ok(blamed) => break (range, blamed),
             Err(err) if err.to_string().contains("no match") => continue,
             Err(err) => return Err(err),
         }
     };
-    let blamed = why::parse_blame(&blame);
-    if !blamed.iter().any(why::Blamed::is_committed) {
+    if !blamed.iter().any(git::Blamed::is_committed) {
         return Ok(None);
     }
     // The history is of HEAD's version of the file, whose line numbers differ
@@ -1217,10 +1216,10 @@ fn look_up(repo: &Repo, target: &why::Target) -> Result<Option<Known>> {
     let range = match &target.lines {
         why::Lines::Function(_) => range,
         why::Lines::Range(..) => {
-            let hunks = why::parse_hunks(&repo.uncommitted_hunks(&target.path)?);
+            let hunks = repo.uncommitted_hunks(&target.path)?;
             let head: Vec<usize> = blamed
                 .iter()
-                .filter_map(|line| why::head_line(&hunks, line.line))
+                .filter_map(|line| git::head_line(&hunks, line.line))
                 .collect();
             let (Some(first), Some(last)) = (head.iter().min(), head.iter().max()) else {
                 bail!("could not find {} in HEAD", target.label());
@@ -1228,8 +1227,7 @@ fn look_up(repo: &Repo, target: &why::Target) -> Result<Option<Known>> {
             format!("{first},{last}")
         }
     };
-    let mut history =
-        why::parse_history(&repo.line_history(&target.path, &range, why::HISTORY_LIMIT + 1)?)?;
+    let mut history = repo.line_history(&target.path, &range, why::HISTORY_LIMIT + 1)?;
     let complete = history.len() <= why::HISTORY_LIMIT;
     history.truncate(why::HISTORY_LIMIT);
     Ok(Some(Known {

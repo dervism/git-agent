@@ -5,6 +5,7 @@
 use super::Repo;
 use super::commit_id::object_hash;
 use super::remote::Destination;
+use super::rewrite::rebase_failure;
 use super::run::Git;
 use crate::safe_text::one_line;
 use crate::ui;
@@ -39,22 +40,13 @@ impl Repo {
             return Ok(());
         }
         let _ = self.command(&["rebase", "--abort"]).captured();
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let conflicts: Vec<&str> = stdout
-            .lines()
-            .chain(stderr.lines())
-            .filter(|line| line.starts_with("CONFLICT"))
-            .collect();
-        if conflicts.is_empty() {
-            bail!("`git rebase` failed: {}", stderr.trim());
-        }
-        bail!(
-            "your changes conflict with the new remote commits, so the rebase was cancelled:\n  {}\n\
-             Run `git pull --rebase`, resolve the conflicts, then `git push`",
-            conflicts.join("\n  ")
-        );
+        Err(rebase_failure(&output, |conflicts| {
+            format!(
+                "your changes conflict with the new remote commits, so the rebase was cancelled:\n  \
+                 {conflicts}\n\
+                 Run `git pull --rebase`, resolve the conflicts, then `git push`"
+            )
+        }))
     }
 
     /// Pushes `commit` to `destination`, and nothing else: no tags, whatever `push.followTags`

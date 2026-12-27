@@ -143,8 +143,8 @@ The core:
 
 | Module | What it does |
 | --- | --- |
-| `git.rs` | The wrapper around the `git` command line: `Repo`, what each git runs with (the index, hooks and attributes), and the settings, pathspecs and revisions the modules below share. |
-| `git/run.rs` | Running git: its command for this repository and for a read for the secret checks, and the runners on it, for git's output as text or bytes, a list of names, input on its stdin, its output as it comes, or whether `git diff` finds a difference. |
+| `git.rs` | The wrapper around the `git` command line: `Repo`, what each git runs with (the index, hooks and attributes), and the pathspecs and revisions the modules below share. |
+| `git/run.rs` | Running git, which only this module starts: `Git`, a command the modules beside it build and run but can't start themselves, with the settings of a read, for git's output as text or bytes, a list of names, input on its stdin, its output as it comes, or whether `git diff` finds a difference. |
 | `git/status.rs` | What the work tree and the index hold: ignored and untracked files, staged and unmerged paths, an operation in progress, and whether anything changed. |
 | `git/index.rs` | The index: staging and unstaging, its trees, patches applied to it, and the submodule pointers a diff hides. |
 | `git/diff.rs` | What changed, as git's diffs show it (`Scope`, `Changes`), and git's diff text cut into one part per file, without the header lines that only repeat the first or name blobs. |
@@ -161,7 +161,7 @@ The core:
 | `git/names.rs` | How git writes file names, and the readable form git-agent shows them in. |
 | `git/lossless.rs` | Text that holds any bytes, so a patch of a file that isn't UTF-8 reaches `git apply` unchanged. |
 | `git/settings.rs` | git's settings, read as git reads them, booleans included, and where the user's attributes file is. |
-| `git/failure.rs` | How a failed git command is shown: the command and git's error, each URL in them without its user name and password. |
+| `git/failure.rs` | How a failed git or `gh` command is shown: the command and its error, each URL in them without its user name and password. |
 | `git/worktree.rs` | `TempWorktree`: a temporary checkout that leaves the user's work tree, index and branches alone. |
 | `git/commit_id.rs` | `CommitId`: a commit, the same as another by its full hash, shown by the abbreviation git gives it, and the full hash an object is named by. |
 | `git/tips.rs` | Where HEAD and the refs point before a commit and after it, and the commits new between: what a commit and its hooks made. |

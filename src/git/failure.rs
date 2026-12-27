@@ -1,24 +1,31 @@
-//! How git-agent shows a git command that failed: the command and what git said, with every URL in
-//! them shown without the user name and password it may hold, as git itself shows a URL.
+//! How git-agent shows a git command that failed, or another that works with the repository: the
+//! command and what it said, with every URL in them shown without the user name and password it may
+//! hold, as git itself shows a URL.
 
 /// What separates a URL's scheme from the rest of it.
 const SCHEME_END: &str = "://";
 
 /// What git with `args` failing says: the command, then `said`, git's error or how it ended.
 pub(super) fn failure(args: &[&str], said: &[u8]) -> String {
-    described(args, "failed", said)
+    failure_of("git", args, said)
+}
+
+/// What another `program` that works with the repository, such as `gh`, says when it fails with
+/// `args`, as [`failure`] does.
+pub(crate) fn failure_of(program: &str, args: &[&str], said: &[u8]) -> String {
+    described(program, args, "failed", said)
 }
 
 /// What git with `args` failing in git-agent's temporary worktree says, as [`failure`] does.
 pub(super) fn failure_in_worktree(args: &[&str], said: &[u8]) -> String {
-    described(args, "failed in the temporary worktree", said)
+    described("git", args, "failed in the temporary worktree", said)
 }
 
-fn described(args: &[&str], what_happened: &str, said: &[u8]) -> String {
-    let command: Vec<String> = args.iter().map(|arg| without_credentials(arg)).collect();
+fn described(program: &str, args: &[&str], what_happened: &str, said: &[u8]) -> String {
+    let args: Vec<String> = args.iter().map(|arg| without_credentials(arg)).collect();
     format!(
-        "`git {}` {what_happened}: {}",
-        command.join(" "),
+        "`{program} {}` {what_happened}: {}",
+        args.join(" "),
         text_without_credentials(String::from_utf8_lossy(said).trim())
     )
 }
@@ -81,6 +88,10 @@ mod tests {
             "`git clean -ffdxq` failed in the temporary worktree: denied"
         );
         assert_eq!(failure(&["fetch"], b""), "`git fetch` failed: ");
+        assert_eq!(
+            failure_of("gh", &["pr", "list"], b"not logged in\n"),
+            "`gh pr list` failed: not logged in"
+        );
     }
 
     /// A URL among the arguments, and one git repeats in its error, are named without the user

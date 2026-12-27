@@ -1,5 +1,6 @@
 //! Pull requests and issues through the GitHub CLI (`gh`), which brings its own login.
 
+use crate::git::failure_of;
 use crate::safe_text::one_line;
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{self, ErrorKind, Write};
@@ -56,11 +57,7 @@ fn start_error(err: io::Error) -> anyhow::Error {
 fn output(dir: &Path, args: &[&str]) -> Result<String> {
     let output = gh(dir, args).output().map_err(start_error)?;
     if !output.status.success() {
-        bail!(
-            "`gh {}` failed: {}",
-            args[..2].join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        bail!(failure_of("gh", &args[..2], &output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

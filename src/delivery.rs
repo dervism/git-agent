@@ -1486,7 +1486,7 @@ mod tests {
             ),
             (
                 format!("git tag blob {blob}"),
-                "git couldn't tell whether refs/tags/blob holds it (error: object",
+                "git couldn't tell whether refs/tags/blob holds it (`git merge-base --is-ancestor",
             ),
             (
                 "git tag snap 'HEAD^{tree}'".to_owned(),

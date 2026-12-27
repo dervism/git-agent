@@ -2,6 +2,7 @@
 //! `exec` lines, run in a temporary worktree so the user's work tree, index and branches are left
 //! alone, the git a fold needs, and moving HEAD to the new tip.
 
+use super::failure::failure;
 use super::run::Git;
 use super::worktree::TempWorktree;
 use super::{Repo, shell_quote};
@@ -164,7 +165,9 @@ fn rebase(worktree: &TempWorktree, base: Option<&str>, todo_path: &Path) -> Resu
     let output = rebase_command(worktree, base, todo_path).captured()?;
     if !output.status.success() {
         abort_rebase(worktree);
-        return Err(rebase_failure(&output));
+        return Err(rebase_failure(&output, |conflicts| {
+            format!("moving the commits as planned runs into conflicts:\n  {conflicts}")
+        }));
     }
     if rebase_in_progress(worktree)? {
         abort_rebase(worktree);
@@ -207,8 +210,12 @@ fn abort_rebase(worktree: &TempWorktree) {
         .captured();
 }
 
-/// Why the rebase whose `output` this is failed: the conflicts it ran into, or git's error.
-fn rebase_failure(output: &Output) -> anyhow::Error {
+/// Why the rebase whose `output` this is failed: the conflicts it ran into, a line each, as
+/// `on_conflicts` tells of them, or git's error.
+pub(super) fn rebase_failure(
+    output: &Output,
+    on_conflicts: impl FnOnce(&str) -> String,
+) -> anyhow::Error {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let conflicts: Vec<&str> = stdout
@@ -217,12 +224,9 @@ fn rebase_failure(output: &Output) -> anyhow::Error {
         .filter(|line| line.starts_with("CONFLICT"))
         .collect();
     if conflicts.is_empty() {
-        anyhow!("`git rebase` failed: {}", stderr.trim())
+        anyhow!(failure(&["rebase"], &output.stderr))
     } else {
-        anyhow!(
-            "moving the commits as planned runs into conflicts:\n  {}",
-            conflicts.join("\n  ")
-        )
+        anyhow!(on_conflicts(&conflicts.join("\n  ")))
     }
 }
 
@@ -637,6 +641,34 @@ mod tests {
         assert!(!rebase_in_progress(&worktree).unwrap());
         assert_eq!(worktree.head().unwrap(), head);
         assert_eq!(repo.resolve("HEAD").unwrap().unwrap(), head);
+    }
+
+    /// A failed rebase tells of its conflicts, on whichever stream git named them, and otherwise
+    /// says what git said.
+    #[cfg(unix)]
+    #[test]
+    fn tells_a_rebases_conflicts_from_its_other_failures() {
+        let failed = |stdout: &str, stderr: &str| {
+            let output = Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            };
+            rebase_failure(&output, |conflicts| format!("conflicts: {conflicts}")).to_string()
+        };
+
+        assert_eq!(
+            failed(
+                "Rebasing (1/2)\nCONFLICT (content): a\n",
+                "CONFLICT b\nhint: c\n"
+            ),
+            "conflicts: CONFLICT (content): a\n  CONFLICT b"
+        );
+        assert_eq!(
+            failed("Rebasing (1/2)\n", "fatal: no such commit\n"),
+            "`git rebase` failed: fatal: no such commit"
+        );
+        assert_eq!(failed("", ""), "`git rebase` failed: ");
     }
 
     /// The rebase's git runs in its checkout without hooks, whatever `GIT_DIR`, `GIT_WORK_TREE` and

@@ -1222,6 +1222,31 @@ mod tests {
         assert_eq!(starting_git.collect::<Vec<_>>(), ["git/run.rs"]);
     }
 
+    /// How git reads history as it is stored is set in `git/stored.rs` alone, so that the secret
+    /// checks and the push can't come to read different histories. `Repo::resolve` in `git/log.rs`
+    /// turns replacements off by itself: it follows grafts, as the user's git does for a revision
+    /// such as `HEAD~1`.
+    #[test]
+    fn only_stored_says_how_stored_history_is_read() {
+        let setting = |text: &str| -> Vec<String> {
+            let sources = sources();
+            let found = sources.iter().filter(|source| source.raw.contains(text));
+            let files = found.map(|source| source.file.clone());
+            files.filter(|file| file != "layers.rs").collect()
+        };
+        for only_stored in ["GIT_GRAFT_FILE", "useBitmaps", "GIT_NO_REPLACE_OBJECTS"] {
+            let files = setting(only_stored);
+            assert!(
+                files.iter().all(|file| file == "git/stored.rs"),
+                "{files:?}"
+            );
+        }
+        assert_eq!(
+            setting("no-replace-objects"),
+            ["git/log.rs", "git/stored.rs"]
+        );
+    }
+
     /// No code names a device that is the terminal, or a path to one of the process's file
     /// descriptors. It matches the paths as written, so a path built at run time gets past it.
     #[test]

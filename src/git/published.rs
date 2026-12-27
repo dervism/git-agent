@@ -5,12 +5,27 @@ use super::Repo;
 use super::commit_id::object_hash;
 use super::diff::Scope;
 use super::log::LogMarks;
+use super::run::{Git, readable};
 use crate::temp::PrivateDir;
 use anyhow::{Context, Result};
 use std::fs;
 use std::io::BufRead;
 
+/// How a read for the secret checks prints: a blank context line as git prints it by default, so
+/// that line numbers come out right, and git's default size above which a file counts as binary.
+const PUBLISHED_SETTINGS: [&str; 4] = [
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "core.bigFileThreshold=512m",
+];
+
 impl Repo {
+    /// git with `args` for a read for the secret checks, of history as it is stored.
+    pub(super) fn published_command(&self, args: &[&str]) -> Git {
+        self.stored(&readable(&PUBLISHED_SETTINGS), args)
+    }
+
     /// Runs a read for the secret checks, as [`Repo::published_command`] sets it up, and gives
     /// `read` git's output as git writes it, so that none of it is held whole.
     fn stream_published<T>(

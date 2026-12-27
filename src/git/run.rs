@@ -39,22 +39,6 @@ const PATHSPEC_SETTINGS: [&str; 4] = [
     "GIT_ICASE_PATHSPECS",
 ];
 
-/// What the reads for the secret checks add to a readable read: the objects as they are,
-/// rather than as `git replace` shows them, a blank context line as git prints it by default,
-/// so that line numbers come out right, and git's default size above which a file counts as
-/// binary.
-const PUBLISHED_SETTINGS: [&str; 5] = [
-    "--no-replace-objects",
-    "-c",
-    "diff.suppressBlankEmpty=false",
-    "-c",
-    "core.bigFileThreshold=512m",
-];
-
-/// A graft file that can't exist on Unix, where `/dev/null` is no folder, so git reads no grafts
-/// and doesn't warn about a missing file. Elsewhere the reads and the push still read the same one.
-const NO_GRAFTS: &str = "/dev/null/no-grafts";
-
 /// A git command that this module alone starts, by the runner that fits what's needed of it.
 #[must_use]
 pub(super) struct Git {
@@ -104,13 +88,6 @@ impl Git {
     pub(super) fn env(mut self, name: &str, value: impl AsRef<OsStr>) -> Self {
         self.command.env(name, value);
         self
-    }
-
-    /// The command, seeing each commit with the parents it records, not those a graft gives it, as
-    /// the reads for the secret checks and the push both do. A shallow clone's history still ends
-    /// where the clone cut it, for both.
-    pub(super) fn without_grafts(self) -> Self {
-        self.env("GIT_GRAFT_FILE", NO_GRAFTS)
     }
 
     /// The command in a process group of its own, which Ctrl-C at git-agent doesn't reach.
@@ -190,7 +167,7 @@ impl Git {
 
     /// Runs git with `input` on its standard input and returns its stdout. An exit code outside
     /// `success` fails with its stderr.
-    fn with_input(mut self, input: &[u8], success: &[i32]) -> Result<Vec<u8>> {
+    pub(super) fn with_input(mut self, input: &[u8], success: &[i32]) -> Result<Vec<u8>> {
         let mut child = self.piped(Stdio::piped())?;
         // A thread writes the input, so git can't block on a full stdout meanwhile.
         let mut stdin = child.stdin.take().context("git has no input")?;
@@ -273,6 +250,12 @@ impl Repo {
     /// git with `args` for this repository: in its folder, with its index and attributes, and with
     /// its hooks unless they are off.
     pub(super) fn command(&self, args: &[&str]) -> Git {
+        self.command_with(&[], args)
+    }
+
+    /// git as [`Repo::command`] runs it, with `settings` before `args`, which a failure doesn't
+    /// name.
+    pub(super) fn command_with(&self, settings: &[&str], args: &[&str]) -> Git {
         let mut command = Command::new("git");
         command.current_dir(&self.workdir);
         if self.hooks_off {
@@ -283,6 +266,7 @@ impl Repo {
                 .arg("-c")
                 .arg(format!("core.attributesFile={}", attributes.display()));
         }
+        command.args(settings);
         for name in PATHSPEC_SETTINGS {
             command.env_remove(name);
         }
@@ -342,12 +326,6 @@ impl Repo {
         self.nul_list(&[&WHOLE_TREE[..], args].concat())
     }
 
-    /// git with `args` for a read for the secret checks.
-    pub(super) fn published_command(&self, args: &[&str]) -> Git {
-        self.command(&readable(&[&PUBLISHED_SETTINGS[..], args].concat()))
-            .without_grafts()
-    }
-
     /// Whether `git diff` with `args` finds a difference, by its exit status: 1 says it does and 0
     /// that it doesn't. Any other status is a failure, with git's error.
     pub(super) fn has_diff(&self, args: &[&str]) -> Result<bool> {
@@ -360,7 +338,7 @@ impl Repo {
 }
 
 /// `args` with the settings of a read whose output names files to people or models.
-fn readable<'a>(args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn readable<'a>(args: &[&'a str]) -> Vec<&'a str> {
     [&READABLE_NAMES[..], &WHOLE_TREE, &UTF8_LOGS, args].concat()
 }
 

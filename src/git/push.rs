@@ -11,12 +11,6 @@ use crate::safe_text::one_line;
 use crate::ui;
 use anyhow::{Context, Result, bail};
 
-/// Has `git push` find what to send by walking the history, not through reachability bitmaps. It
-/// sets `pack.useBitmaps`, which git has read since bitmaps came in 2.0, rather than
-/// `push.useBitmaps`, which came in 2.38: git 2.31 to 2.37 would ignore that as a key it doesn't
-/// know.
-const NO_BITMAPS: [&str; 2] = ["-c", "pack.useBitmaps=false"];
-
 impl Repo {
     /// The commits on the current branch's upstream that the branch lacks, as `<hash> <subject>`
     /// lines, as [`Repo::fetch_for_push`] left them. Empty without an upstream, or when its branch
@@ -62,7 +56,7 @@ impl Repo {
         Ok(())
     }
 
-    /// The `git push` of [`Repo::push_commit`], with `stdout` for git's standard output. It isn't
+    /// The `git push` of [`Repo::push_commit`]. Its standard output has to be another than
     /// git-agent's own: a `pre-push` hook writes there. With the reader of that output gone, the
     /// hook would die, and the push with it. The push runs without replacements, grafts and
     /// bitmaps, so that it sends the history the secret checks read, whichever of git's programs
@@ -73,7 +67,6 @@ impl Repo {
         let commit = object_hash(commit)?;
         let refspec = format!("{commit}:refs/heads/{}", destination.branch);
         let push = [
-            "--no-replace-objects",
             "push",
             "--no-follow-tags",
             destination.submodules.option(),
@@ -81,9 +74,7 @@ impl Repo {
             &destination.remote,
             &refspec,
         ];
-        Ok(self
-            .command(&[&NO_BITMAPS[..], &push].concat())
-            .without_grafts())
+        Ok(self.stored(&[], &push))
     }
 
     /// Makes the branch of `destination` track it, as `git push --set-upstream` does, once a push

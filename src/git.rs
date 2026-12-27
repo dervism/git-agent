@@ -21,6 +21,7 @@ mod rewrite;
 mod run;
 mod settings;
 mod status;
+mod stored;
 #[cfg(test)]
 pub mod test_support;
 mod tips;

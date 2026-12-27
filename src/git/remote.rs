@@ -259,12 +259,8 @@ impl Repo {
             .iter()
             .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
             .collect::<Result<_>>()?;
-        let args = [
-            "--no-replace-objects",
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype)",
-        ];
-        let output = self.git_with_input_and_output(&args, input.as_bytes(), &[0])?;
+        let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+        let output = self.stored(&[], &args).with_input(input.as_bytes(), &[0])?;
         Ok(String::from_utf8_lossy(&output)
             .lines()
             .filter_map(|line| line.strip_suffix(" commit"))

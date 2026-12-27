@@ -145,6 +145,7 @@ The core:
 | --- | --- |
 | `git.rs` | The wrapper around the `git` command line: `Repo`, what each git runs with (the index, hooks and attributes), and the pathspecs and revisions the modules below share. |
 | `git/run.rs` | Running git, which only this module starts: `Git`, a command the modules beside it build and run but can't start themselves, with the settings of a read, for git's output as text or bytes, a list of names, input on its stdin, its output as it comes, or whether `git diff` finds a difference. |
+| `git/stored.rs` | git on history as it is stored, without replacements, grafts or bitmaps, for the secret checks' reads and the push. |
 | `git/status.rs` | What the work tree and the index hold: ignored and untracked files, staged and unmerged paths, an operation in progress, and whether anything changed. |
 | `git/index.rs` | The index: staging and unstaging, its trees, patches applied to it, and the submodule pointers a diff hides. |
 | `git/diff.rs` | What changed, as git's diffs show it (`Scope`, `Changes`), and git's diff text cut into one part per file, without the header lines that only repeat the first or name blobs. |

@@ -156,6 +156,10 @@ fn size_in(hash: &str, header: &str) -> Option<u64> {
     }
 }
 
+/// Has git stream a blob over this size, its big-file threshold, rather than inflate it whole
+/// first.
+const STREAMED: [&str; 2] = ["-c", "core.bigFileThreshold=16m"];
+
 impl Repo {
     /// The sizes in bytes of the blobs `hashes`, as they are rather than as a replacement shows
     /// them, read by one `git cat-file`. Fails on one that is missing or isn't a blob.
@@ -164,8 +168,9 @@ impl Repo {
             .iter()
             .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
             .collect::<Result<_>>()?;
-        let args = ["--no-replace-objects", "cat-file", "--batch-check"];
-        let output = self.git_with_input_and_output(&args, input.as_bytes(), &[0])?;
+        let output = self
+            .stored(&[], &["cat-file", "--batch-check"])
+            .with_input(input.as_bytes(), &[0])?;
         let output = String::from_utf8_lossy(&output);
         let headers: Vec<&str> = output.lines().collect();
         anyhow::ensure!(
@@ -191,13 +196,7 @@ impl Repo {
         let mark = random_hex();
         let format = format!("--batch=%(objectname) %(objecttype) %(objectsize) {mark}");
         let child = self
-            .command(&[
-                "-c",
-                "core.bigFileThreshold=16m",
-                "--no-replace-objects",
-                "cat-file",
-                &format,
-            ])
+            .stored(&STREAMED, &["cat-file", &format])
             .reader(Stdio::piped())?;
         Ok(BlobBatch::new(child, mark)?)
     }
@@ -206,16 +205,8 @@ impl Repo {
     /// git writes it.
     pub fn open_blob(&self, hash: &str) -> Result<Blob> {
         let hash = object_hash(hash)?;
-        // A blob over git's big-file threshold is streamed rather than inflated whole first.
         let child = self
-            .command(&[
-                "-c",
-                "core.bigFileThreshold=16m",
-                "--no-replace-objects",
-                "cat-file",
-                "blob",
-                hash,
-            ])
+            .stored(&STREAMED, &["cat-file", "blob", hash])
             .reader(Stdio::null())?;
         Ok(Blob::new(child, hash)?)
     }

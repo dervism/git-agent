@@ -6,6 +6,10 @@
 //! assigned to names such as `password` or `API_KEY`. Placeholders such as
 //! `your-api-key` and references such as `${TOKEN}` are left alone, and so are
 //! secrets in formats none of the rules know.
+//!
+//! `rules` holds the patterns, `line_scan` reads plain text, `diff_scan` reads diffs, and
+//! `key_block` follows a private key's block from line to line. This file holds the words they
+//! share, and what is made from both readers.
 
 use super::finding::{Finding, Place};
 use super::fingerprint::Fingerprint;
@@ -17,9 +21,11 @@ mod key_block;
 mod line_scan;
 mod rules;
 
-pub use diff_scan::{DiffScan, diff, diff_findings};
-pub use line_scan::{
-    Held, LineScan, SecretLine, Windows, give_prints, matched_in, scan_window, secret_lines, text,
+pub use diff_scan::diff;
+pub(super) use diff_scan::{DiffScan, diff_findings};
+pub use line_scan::text;
+pub(super) use line_scan::{
+    Held, LineScan, SecretLine, Windows, give_prints, matched_in, scan_window, secret_lines,
 };
 
 pub const REDACTED: &str = "[REDACTED]";
@@ -84,6 +90,7 @@ pub fn scrub(text: &str) -> String {
     self::text(text, &Place::text("")).text
 }
 
+/// The keys and prints the tests of several readers build.
 #[cfg(test)]
 mod test_support {
     use super::text;

@@ -180,6 +180,8 @@ static COMPILED: LazyLock<Vec<(&Rule, Regex)>> = LazyLock::new(|| {
         .collect()
 });
 
+/// `line` with each secret the rules find replaced by [`REDACTED`], and what they matched added to
+/// `matched`. Characters that hide text have to be out of `line` already.
 pub(super) fn replace_secrets(line: &str, matched: &mut Vec<Matched>) -> String {
     let lower = line.to_ascii_lowercase();
     let mut line = line.to_owned();

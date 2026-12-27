@@ -344,10 +344,14 @@ Commands that name a script, such as `npm run build`, still run it. The `Site` w
 from, the way the `Website` workflow builds it before deploying, so a dependency update that
 breaks the build fails there.
 
-The `overrides` entry in `site/package.json` lifts `postcss-selector-parser`, which
-`@tailwindcss/typography` pins at exactly 6.0.10, to 6.1.6, past an advisory that OSV-Scanner
-reports for 6.0.10. npm applies an override whatever version the parent asks for, so remove it
-once typography no longer pins 6.0.10.
+The `overrides` in `site/package.json` lift packages past advisories that their parents' versions
+hold back. npm applies an override whatever version the parent asks for, so remove each once its
+parent no longer needs it:
+
+- `postcss-selector-parser` to 6.1.6, which `@tailwindcss/typography` pins at exactly 6.0.10.
+- `css-what` 8, `domutils` 4 and `css-select` 7, which uses both, under `svgo`. svgo 4.1.0 asks for
+  the major versions before them. Astro loads svgo only to optimize SVG files, which the site
+  doesn't turn on.
 
 In Claude Code, start the dev server with the `site` configuration in `.claude/launch.json`.
 Astro 7 runs its dev server in the background when it detects a coding agent, and

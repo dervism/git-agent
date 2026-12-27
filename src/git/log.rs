@@ -3,6 +3,7 @@
 
 use super::commit_id::CommitId;
 use super::run::readable;
+use super::stored::NO_REPLACEMENTS;
 use super::{Repo, exclude_pathspecs, random_hex, with_revisions};
 use crate::safe_text::one_line;
 use anyhow::{Context, Result, bail};
@@ -123,13 +124,15 @@ impl Repo {
             .collect()
     }
 
-    /// The full hash of the commit `revision` names, or `None` if it names none.
+    /// The full hash of the commit `revision` names, or `None` if it names none. It reads no
+    /// replacements, but unlike [`Repo::stored_command`] it follows grafts, as the user's git does
+    /// for a revision such as `HEAD~1`.
     pub fn resolve(&self, revision: &str) -> Result<Option<String>> {
         if revision.starts_with('-') {
             return Ok(None);
         }
         let output = self
-            .command(&["--no-replace-objects", "rev-parse", "--verify", "--quiet"])
+            .command_with(&NO_REPLACEMENTS, &["rev-parse", "--verify", "--quiet"])
             .arg(format!("{revision}^{{commit}}"))
             .captured()?;
         let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -369,7 +372,10 @@ fn patches_in(log: &mut dyn BufRead, marks: &LogMarks) -> Result<Vec<CommitPatch
         }
         line.clear();
     }
-    Ok(commits.into_iter().map(RawPatch::read).collect())
+    Ok(commits
+        .into_iter()
+        .map(RawPatch::into_commit_patch)
+        .collect())
 }
 
 /// A commit whose message and patch are being read, as git writes them.
@@ -396,7 +402,7 @@ impl RawPatch {
         self.patch.push(b'\n');
     }
 
-    fn read(self) -> CommitPatch {
+    fn into_commit_patch(self) -> CommitPatch {
         CommitPatch {
             id: self.id,
             message: String::from_utf8_lossy(&self.message).trim().to_owned(),
@@ -543,8 +549,6 @@ mod tests {
         assert!(commits[0].message.ends_with("tail"), "{commits:?}");
     }
 
-    /// Output whose marks didn't come out as written, as with a log encoding such as UTF-16,
-    /// fails rather than read as no commits.
     /// A record of [`Repo::commits`]'s log names its commit by both hashes, and fails the read
     /// rather than be skipped when they don't fit: a record that isn't one, as when the marks
     /// didn't come out as written.
@@ -645,6 +649,23 @@ esac
         }
     }
 
+    /// Bytes that aren't UTF-8 come out as replacement characters, and the rest of the message and
+    /// the patch is kept.
+    #[test]
+    fn keeps_a_message_and_a_patch_that_are_not_utf8() {
+        let full = format!("1a2b3c4{}", "0".repeat(33));
+        let mut log = format!("\u{1e}{full} 1a2b3c4\n").into_bytes();
+        log.extend(b"caf\xe9 opens\n\x1f\n\n+caf\xe9 = 1\n+open = 2\n");
+
+        let read = patches_in(&mut log.as_slice(), &LogMarks::plain()).unwrap();
+
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].message, "caf\u{fffd} opens");
+        assert_eq!(read[0].patch, "\n\n+caf\u{fffd} = 1\n+open = 2\n");
+    }
+
+    /// Output whose marks didn't come out as written, as with a log encoding such as UTF-16,
+    /// fails rather than read as no commits.
     #[test]
     fn refuses_a_list_of_commits_with_a_record_that_has_no_hash() {
         let patches = |text: &str| patches_in(&mut text.as_bytes(), &LogMarks::plain());

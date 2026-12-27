@@ -74,7 +74,7 @@ impl Repo {
             &destination.remote,
             &refspec,
         ];
-        Ok(self.stored(&[], &push))
+        Ok(self.stored_command(&[], &push))
     }
 
     /// Makes the branch of `destination` track it, as `git push --set-upstream` does, once a push

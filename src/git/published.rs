@@ -23,7 +23,7 @@ const PUBLISHED_SETTINGS: [&str; 4] = [
 impl Repo {
     /// git with `args` for a read for the secret checks, of history as it is stored.
     pub(super) fn published_command(&self, args: &[&str]) -> Git {
-        self.stored(&readable(&PUBLISHED_SETTINGS), args)
+        self.stored_command(&readable(&PUBLISHED_SETTINGS), args)
     }
 
     /// Runs a read for the secret checks, as [`Repo::published_command`] sets it up, and gives

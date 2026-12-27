@@ -169,7 +169,7 @@ impl Repo {
             .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
             .collect::<Result<_>>()?;
         let output = self
-            .stored(&[], &["cat-file", "--batch-check"])
+            .stored_command(&[], &["cat-file", "--batch-check"])
             .with_input(input.as_bytes(), &[0])?;
         let output = String::from_utf8_lossy(&output);
         let headers: Vec<&str> = output.lines().collect();
@@ -196,7 +196,7 @@ impl Repo {
         let mark = random_hex();
         let format = format!("--batch=%(objectname) %(objecttype) %(objectsize) {mark}");
         let child = self
-            .stored(&STREAMED, &["cat-file", &format])
+            .stored_command(&STREAMED, &["cat-file", &format])
             .reader(Stdio::piped())?;
         Ok(BlobBatch::new(child, mark)?)
     }
@@ -206,7 +206,7 @@ impl Repo {
     pub fn open_blob(&self, hash: &str) -> Result<Blob> {
         let hash = object_hash(hash)?;
         let child = self
-            .stored(&STREAMED, &["cat-file", "blob", hash])
+            .stored_command(&STREAMED, &["cat-file", "blob", hash])
             .reader(Stdio::null())?;
         Ok(Blob::new(child, hash)?)
     }

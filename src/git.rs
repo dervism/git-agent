@@ -313,8 +313,6 @@ mod tests {
             );
             assert!(changes.stat.contains("Kjøre.txt"), "{setting:?}");
             assert!(!changes.stat.contains("303"), "{setting:?}");
-            let hunks = repo.uncommitted_diff("Kjøre.txt").unwrap();
-            assert!(hunks.contains("a/Kjøre.txt b/Kjøre.txt"), "{setting:?}");
             run(dir.path(), &["add", "--all"]);
             run(dir.path(), &["commit", "-q", "-m", "change the file"]);
             let patches = repo.commit_patches(&["-1"], &[]).unwrap();

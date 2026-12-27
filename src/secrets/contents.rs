@@ -1068,6 +1068,22 @@ mod tests {
         assert_eq!(scanned.findings.len(), 1);
     }
 
+    /// A text file over the cap, which is read as a stream, is read as it is too.
+    #[test]
+    fn streams_a_blob_and_not_its_replacement() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let keyed = format!("aws {}\n", aws_key());
+        let hidden = blob(dir, "keyed.txt", keyed.as_bytes());
+        let plain = format!("{}\n", "x".repeat(keyed.len() - 1));
+        let stand_in = blob(dir, "plain.txt", plain.as_bytes());
+        run(dir, &["replace", &hidden, &stand_in]);
+
+        let scanned = scan(&repo, &[file("keyed.txt", &hidden, &[])], 4).unwrap();
+
+        assert_eq!(scanned.findings.len(), 1);
+    }
+
     /// Every blob up to the cap comes from one git, however many are read.
     #[test]
     fn reads_every_blob_up_to_the_cap_through_one_git() {

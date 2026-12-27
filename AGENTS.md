@@ -251,6 +251,7 @@ The layer tests in `src/layers.rs` check the source as a whole:
   parent declares;
 - that one place each sends to the model, commits and pushes, that only `server` talks over the
   network and only a few files start processes, and that the crate forbids unsafe code;
+- that only `git/stored.rs` sets how git reads history as it is stored;
 - that only `cli` uses clap, only a few files open files for writing, and no module defines or
   imports macros outside tests;
 - that `Cargo.toml` adds no code the checks don't read: no build script, no path or git

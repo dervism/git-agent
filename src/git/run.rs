@@ -25,8 +25,8 @@ const READABLE_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
 pub(super) const WHOLE_TREE: [&str; 2] = ["-c", "diff.relative=false"];
 
 /// Makes `git log` and its kin write messages in UTF-8, whatever `i18n.logOutputEncoding`
-/// says: an encoding such as UTF-16 would split the marks that [`super::MarkedLog`] reads records
-/// by.
+/// says: an encoding such as UTF-16 would split the marks, [`super::LogMarks`], that a
+/// log is read by.
 const UTF8_LOGS: [&str; 2] = ["-c", "i18n.logOutputEncoding=UTF-8"];
 
 /// Settings in the environment that change what a pathspec means. git-agent writes its

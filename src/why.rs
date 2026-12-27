@@ -565,8 +565,6 @@ mod tests {
         }
     }
 
-    /// A commit message can hold git's separator bytes, with a whole record between them; the
-    /// history still holds only the real commits.
     #[test]
     fn sends_the_whole_history_when_it_fits() {
         let history = [change(3, 2), change(2, 2), change(1, 2)];

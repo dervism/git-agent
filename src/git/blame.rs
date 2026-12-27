@@ -387,6 +387,8 @@ mod tests {
         assert_eq!(head_line(&[], 4), Some(4));
     }
 
+    /// A commit message can hold git's separator bytes, with a whole record between them; the
+    /// history still holds only the real commits.
     #[test]
     fn reads_a_history_whose_commit_message_holds_separator_bytes() {
         let (dir, repo) = isolated_repo();

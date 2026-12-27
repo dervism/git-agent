@@ -260,7 +260,9 @@ impl Repo {
             .map(|hash| object_hash(hash).map(|hash| format!("{hash}\n")))
             .collect::<Result<_>>()?;
         let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
-        let output = self.stored(&[], &args).with_input(input.as_bytes(), &[0])?;
+        let output = self
+            .stored_command(&[], &args)
+            .with_input(input.as_bytes(), &[0])?;
         Ok(String::from_utf8_lossy(&output)
             .lines()
             .filter_map(|line| line.strip_suffix(" commit"))
@@ -448,6 +450,27 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
+
+    /// Of the hashes asked for, only commits this repository has come back, also one that a
+    /// replacement shows as something else.
+    #[test]
+    fn finds_the_commits_that_are_here_whatever_a_replacement_shows() {
+        let (dir, repo) = isolated_repo();
+        let dir = dir.path();
+        let first = head(&repo);
+        run(dir, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let second = head(&repo);
+        let tree = run(dir, &["rev-parse", "HEAD^{tree}"]);
+        run(dir, &["replace", "-f", &first, tree.trim()]);
+
+        let missing = "1".repeat(40);
+        let found = repo
+            .commits_here(&[&first, &missing, tree.trim(), &second])
+            .unwrap();
+
+        assert_eq!(found, [first, second]);
+        assert!(repo.commits_here(&[]).unwrap().is_empty());
+    }
 
     /// The branch a bare push goes to under each `push.default`, for `feature` with an upstream
     /// on `origin`, pushed to `origin` or to `fork`. Where git would push nothing, so does this.

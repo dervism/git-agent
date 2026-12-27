@@ -1234,13 +1234,18 @@ mod tests {
         };
         for only_stored in [
             "git_graft_file",
-            "pack.usebitmaps",
+            "usebitmaps",
             "\"core.usereplacerefs=",
             "no-replace-objects",
         ] {
             let files = setting(only_stored);
             assert_eq!(files, set(&["git/stored.rs"]), "{only_stored}");
         }
+        // `Repo::resolve` reads no replacements either, but follows grafts.
+        assert_eq!(
+            setting("no_replacements"),
+            set(&["git/log.rs", "git/stored.rs"])
+        );
         for nowhere in ["git_no_replace_objects", "git_replace_ref_base"] {
             assert_eq!(setting(nowhere), set(&[]), "{nowhere}");
         }

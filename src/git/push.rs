@@ -62,7 +62,7 @@ impl Repo {
     /// bitmaps, so that it sends the history the secret checks read, whichever of git's programs
     /// sends it for the remote. A `pre-push` hook inherits that environment: the git it runs sees
     /// no replacements or grafts either, and uses no bitmaps, though git's submodule commands set
-    /// the first two aside.
+    /// the graft file aside.
     fn push_command(&self, commit: &str, destination: &Destination) -> Result<Git> {
         let commit = object_hash(commit)?;
         let refspec = format!("{commit}:refs/heads/{}", destination.branch);

@@ -10,10 +10,10 @@ use super::run::Git;
 pub(super) const NO_REPLACEMENTS: [&str; 3] =
     ["--no-replace-objects", "-c", "core.useReplaceRefs=false"];
 
-/// Has git find what a push sends by walking the history. Reachability bitmaps written while a graft was in place hold
-/// the grafted history. `pack.useBitmaps` has been there since bitmaps came in 2.0, unlike
-/// `push.useBitmaps`, which came in 2.38: git 2.31 to 2.37 would ignore that as a key it doesn't
-/// know.
+/// Has git find what a push sends by walking the history. Reachability bitmaps written while a
+/// graft was in place hold the grafted history. `pack.useBitmaps` has been there since bitmaps came
+/// in 2.0, unlike `push.useBitmaps`, which came in 2.38: git 2.31 to 2.37 would ignore that as a key
+/// it doesn't know.
 const NO_BITMAPS: [&str; 2] = ["-c", "pack.useBitmaps=false"];
 
 /// A graft file that can't exist on Unix, where `/dev/null` is no folder, so git reads no grafts

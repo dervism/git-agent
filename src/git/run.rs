@@ -111,12 +111,12 @@ impl Git {
     }
 
     /// Runs git without input, and returns its stdout as it is, failing with its stderr.
-    pub(super) fn stdout(mut self) -> Result<Vec<u8>> {
-        let output = self.command.output().context(NOT_STARTED)?;
-        if !output.status.success() {
-            bail!(self.failed(output.status, &output.stderr));
-        }
-        Ok(output.stdout)
+    pub(super) fn stdout(self) -> Result<Vec<u8>> {
+        self.stream(None, |output| {
+            let mut stdout = Vec::new();
+            output.read_to_end(&mut stdout)?;
+            Ok(stdout)
+        })
     }
 
     /// Runs a git that answers a question by how it exits: with 0 for yes, for which this returns

@@ -4,7 +4,7 @@
 
 use super::Repo;
 use super::commit_id::CommitId;
-use super::log::{LogMarks, MarkedLog, UNREADABLE_LOG};
+use super::log::{MarkedLog, UNREADABLE_LOG};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
@@ -117,23 +117,16 @@ impl Repo {
     /// The newest `limit` commits that changed the lines `range` of `path` at
     /// HEAD (`git log -L`), each followed by its diff of those lines.
     pub fn line_history(&self, path: &str, range: &str, limit: usize) -> Result<Vec<LineChange>> {
-        let marks = LogMarks::new();
-        let field = marks.field_format();
-        let format = format!(
-            "--format={}%H{field}%h{field}%an{field}%as{field}%B{field}",
-            marks.record_format()
-        );
-        let text = self.git_readable(&[
-            "log",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-show-signature",
-            &format!("--max-count={limit}"),
-            &format,
-            &format!("-L{range}:{path}"),
-        ])?;
-        parse_history(&MarkedLog { text, marks })
+        parse_history(&self.marked_log(
+            &["%H", "%h", "%an", "%as", "%B", ""],
+            &[
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                &format!("--max-count={limit}"),
+                &format!("-L{range}:{path}"),
+            ],
+        )?)
     }
 }
 

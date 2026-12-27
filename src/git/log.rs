@@ -2,9 +2,11 @@
 //! marks no message can hold, and the last pull that changed a branch.
 
 use super::commit_id::CommitId;
+use super::run::readable;
 use super::{Repo, exclude_pathspecs, random_hex, with_revisions};
 use crate::safe_text::one_line;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use std::io::BufRead;
 
 /// A commit on a branch.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +63,7 @@ impl Repo {
     pub fn commit_patches(&self, range: &[&str], exclude: &[String]) -> Result<Vec<CommitPatch>> {
         let excludes = exclude_pathspecs(exclude);
         let marks = LogMarks::new();
-        let format = marks.patch_format();
+        let format = marks.stream_format();
         let mut args = vec![
             "-c",
             "log.follow=false",
@@ -82,11 +84,22 @@ impl Repo {
         args.extend_from_slice(range);
         args.extend(["--", ":/"]);
         args.extend(excludes.iter().map(String::as_str));
-        let log = MarkedLog {
-            text: self.git_readable(&args)?,
-            marks,
-        };
-        log.patches()
+        self.command(&readable(&args))
+            .stream(None, |log| patches_in(log, &marks))
+    }
+
+    /// The commits `git log` with `args` lists, held whole, each record holding `fields`, the
+    /// placeholders of `--format`, set apart by marks.
+    pub(super) fn marked_log(&self, fields: &[&str], args: &[&str]) -> Result<MarkedLog> {
+        let marks = LogMarks::new();
+        let format = format!(
+            "--format={}{}",
+            marks.record_format(),
+            fields.join(&marks.field_format())
+        );
+        let options = ["log", "--no-show-signature", &format];
+        let text = self.git_readable(&[&options[..], args].concat())?;
+        Ok(MarkedLog { text, marks })
     }
 
     /// The commits on HEAD that `base` lacks, oldest first, without merges.
@@ -97,21 +110,11 @@ impl Repo {
     /// The commits `git log` lists for `revisions` (e.g. `main..HEAD`), oldest
     /// first, without merges.
     pub fn commits(&self, revisions: &[&str]) -> Result<Vec<Commit>> {
-        let marks = LogMarks::new();
-        let format = format!("--format={}%H%n%h%n%an%n%as%n%s%n%b", marks.record_format());
-        let mut args = vec![
-            "log",
-            "--reverse",
-            "--no-merges",
-            "--no-show-signature",
-            &format,
-        ];
-        args.extend_from_slice(revisions);
-        args.push("--");
-        let log = MarkedLog {
-            text: self.git_readable(&args)?,
-            marks,
-        };
+        let options = ["--reverse", "--no-merges"];
+        let log = self.marked_log(
+            &["%H%n%h%n%an%n%as%n%s%n%b"],
+            &[&options[..], revisions, &["--"]].concat(),
+        )?;
         log.records(1)
             .iter()
             .filter_map(|parts| parts.first().map(|text| text.trim()))
@@ -265,8 +268,8 @@ pub enum LogLine {
 
 /// `git log` output whose records and fields are set apart by [`LogMarks`].
 pub struct MarkedLog {
-    pub(super) text: String,
-    pub(super) marks: LogMarks,
+    text: String,
+    marks: LogMarks,
 }
 
 impl MarkedLog {
@@ -276,27 +279,6 @@ impl MarkedLog {
         self.text
             .split(record.as_str())
             .map(|text| text.splitn(fields, field.as_str()).collect())
-            .collect()
-    }
-
-    /// The commits of output in [`LogMarks::patch_format`], with their patches. Fails on a
-    /// record that doesn't start with a commit's hash, as when the marks didn't come out as
-    /// written, rather than read a commit as none.
-    fn patches(&self) -> Result<Vec<CommitPatch>> {
-        self.records(4)
-            .into_iter()
-            .filter(|parts| parts.iter().any(|part| !part.trim().is_empty()))
-            .map(|parts| {
-                let mut parts = parts.into_iter();
-                let full = parts.next().unwrap_or_default().trim();
-                let short = parts.next().unwrap_or_default();
-                let id = CommitId::new(full, short).context(UNREADABLE_LOG)?;
-                Ok(CommitPatch {
-                    id,
-                    message: parts.next().unwrap_or_default().trim().to_owned(),
-                    patch: parts.next().unwrap_or_default().to_owned(),
-                })
-            })
             .collect()
     }
 
@@ -360,22 +342,66 @@ impl LogMarks {
     }
 
     /// The record's mark as `git log --format` writes it.
-    pub(super) fn record_format(&self) -> String {
+    fn record_format(&self) -> String {
         format!("%x1e{}", self.value)
     }
 
     /// The field's mark as `git log --format` writes it.
-    pub(super) fn field_format(&self) -> String {
+    fn field_format(&self) -> String {
         format!("%x1f{}", self.value)
     }
+}
 
-    /// The `--format` of a commit's hash and message, before its patch.
-    fn patch_format(&self) -> String {
-        let field = self.field_format();
-        format!(
-            "--format={}%H{field}%h{field}%B{field}",
-            self.record_format()
-        )
+/// The commits of a `log` in [`LogMarks::stream_format`], with their patches. Fails on a log that
+/// starts with anything but a commit, as when the marks didn't come out as written, rather than
+/// read a commit as none.
+fn patches_in(log: &mut dyn BufRead, marks: &LogMarks) -> Result<Vec<CommitPatch>> {
+    let mut commits: Vec<RawPatch> = Vec::new();
+    let mut line = Vec::new();
+    while log.read_until(b'\n', &mut line)? > 0 {
+        match (marks.line(&line)?, commits.last_mut()) {
+            (LogLine::Commit(id), _) => commits.push(RawPatch::of(id)),
+            (LogLine::MessageEnd, Some(commit)) => commit.start_patch(),
+            (LogLine::Text, Some(commit)) if commit.in_patch => commit.patch.extend(&line),
+            (LogLine::Text, Some(commit)) => commit.message.extend(&line),
+            (_, None) if line.trim_ascii().is_empty() => {}
+            (_, None) => bail!(UNREADABLE_LOG),
+        }
+        line.clear();
+    }
+    Ok(commits.into_iter().map(RawPatch::read).collect())
+}
+
+/// A commit whose message and patch are being read, as git writes them.
+struct RawPatch {
+    id: CommitId,
+    message: Vec<u8>,
+    patch: Vec<u8>,
+    in_patch: bool,
+}
+
+impl RawPatch {
+    fn of(id: CommitId) -> Self {
+        Self {
+            id,
+            message: Vec::new(),
+            patch: Vec::new(),
+            in_patch: false,
+        }
+    }
+
+    /// The patch is all that follows the mark, so the end of the mark's line is its first.
+    fn start_patch(&mut self) {
+        self.in_patch = true;
+        self.patch.push(b'\n');
+    }
+
+    fn read(self) -> CommitPatch {
+        CommitPatch {
+            id: self.id,
+            message: String::from_utf8_lossy(&self.message).trim().to_owned(),
+            patch: String::from_utf8_lossy(&self.patch).into_owned(),
+        }
     }
 }
 
@@ -621,26 +647,35 @@ esac
 
     #[test]
     fn refuses_a_list_of_commits_with_a_record_that_has_no_hash() {
-        let patches = |text: &str| MarkedLog::plain(text).patches();
+        let patches = |text: &str| patches_in(&mut text.as_bytes(), &LogMarks::plain());
         let full = format!("1a2b3c4{}", "0".repeat(33));
         let read = patches(&format!(
-            "\u{1e}{full}\u{1f}1a2b3c4\u{1f}subject\n\u{1f}diff --git a/x b/x\n"
+            "\u{1e}{full} 1a2b3c4\nsubject\n\nbody\n\n\u{1f}\n\ndiff --git a/x b/x\n\
+             \u{1e}{full} 1a2b3c4\nempty\n\u{1f}\n"
         ))
         .unwrap();
-        assert_eq!(read.len(), 1);
+        let shown: Vec<(&str, &str)> = read
+            .iter()
+            .map(|commit| (commit.message.as_str(), commit.patch.as_str()))
+            .collect();
         assert_eq!(
-            (read[0].id.clone(), read[0].message.as_str()),
-            (CommitId::of("1a2b3c4"), "subject")
+            shown,
+            [
+                ("subject\n\nbody", "\n\ndiff --git a/x b/x\n"),
+                ("empty", "\n")
+            ]
         );
+        assert_eq!(read[0].id, CommitId::of("1a2b3c4"));
         assert!(patches("").unwrap().is_empty());
         assert!(patches("\n").unwrap().is_empty());
         for broken in [
             "1a2b3c4 subject diff --git a/x b/x",
-            "\u{1e}not a hash\u{1f}subject\u{1f}",
-            "\u{1e}\u{1f}subject\u{1f}diff --git a/x b/x",
-            "\u{1e}1a2\u{1f}subject\u{1f}",
-            "\u{1e}1a2b3c4\u{1f}subject\u{1f}diff --git a/x b/x",
-            &format!("\u{1e}{full}\u{1f}9f9f9f9\u{1f}subject\u{1f}"),
+            "\u{1f}\n",
+            "\u{1e}not a hash\nsubject\n\u{1f}\n",
+            "\u{1e}\nsubject\n\u{1f}\ndiff --git a/x b/x",
+            "\u{1e}1a2 1a2\nsubject\n\u{1f}\n",
+            "\u{1e}1a2b3c4 1a2b3c4\nsubject\n\u{1f}\ndiff --git a/x b/x",
+            &format!("\u{1e}{full} 9f9f9f9\nsubject\n\u{1f}\n"),
         ] {
             assert!(patches(broken).is_err(), "{broken:?}");
         }

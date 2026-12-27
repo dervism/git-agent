@@ -48,7 +48,7 @@ Start from these places. They are pointers, not findings: verify each one in the
 - Model output that becomes an action: commit messages; branch names (`src/branch.rs`,
   checked with `git check-ref-format` in `src/git.rs`); split plans (`src/split.rs`); tidy
   plans (`src/tidy.rs`), where git-agent refuses any rebase todo line it doesn't write itself
-  (`refuse_todo_lines_tidy_doesnt_write` in `src/git.rs`); pull request titles and bodies
+  (`refuse_todo_lines_tidy_doesnt_write` in `src/git/rewrite.rs`); pull request titles and bodies
   passed to `gh`; and the `gh pr create` command shown after a failed pull request, with the
   model's title quoted by `shell_quote` (`create_command` in `src/main.rs`).
 - Repository content that becomes an action: the names of untracked files that `--all` writes
@@ -61,10 +61,10 @@ Start from these places. They are pointers, not findings: verify each one in the
   to your last review of them. Other output reaches the terminal past the gate, as the module
   doc of `src/ui.rs` lists: child processes such as `git push` and `git commit`, with the
   remote's and the hooks' output; clap's help and errors; and panic messages.
-- Processes git-agent starts. `src/layers.rs` limits them to `src/git.rs` and
-  `src/git/worktree.rs` (git), `src/github.rs` (`gh`), `src/split/command.rs` (the user's
-  `split --check` command) and `src/temp.rs` (`chmod`). `edit_file` in `src/git.rs` runs the
-  user's editor. Hooks are off (`NO_HOOKS` in `src/git.rs`) for the git that git-agent runs on
+- Processes git-agent starts. `src/layers.rs` limits them to `src/git/run.rs`
+  (git), `src/git/worktree.rs` (`ps`), `src/github.rs` (`gh`), `src/split/command.rs` (the user's
+  `split --check` command) and `src/temp.rs` (`chmod`). `edit_file` in `src/git/editor.rs` runs
+  the user's editor. Hooks are off (`NO_HOOKS` in `src/git.rs`) for the git that git-agent runs on
   its own behalf: in the temporary worktree, and on a scratch index (`Repo::without_hooks`). The
   user's commits run their hooks, and `src/delivery.rs` checks what they made.
 - The temporary worktree (`src/git/worktree.rs`), where tidy rewrites commits and
